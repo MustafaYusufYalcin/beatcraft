@@ -257,6 +257,11 @@ impl Pattern {
             d.steps.resize(self.steps, 0.0);
         }
     }
+    /// Changes the step count, padding or cutting every channel's steps to match.
+    pub fn set_steps(&mut self, n: usize, channels: usize) {
+        self.steps = n;
+        self.ensure_channels(channels);
+    }
     /// Length in ticks: whole bars covering steps and notes.
     pub fn length_ticks(&self) -> u32 {
         let mut end = self.steps as u32 * STEP_TICKS;
@@ -689,6 +694,20 @@ pub(crate) mod tests {
         assert_eq!(snap_swing(0.126), 0.13);
         assert_eq!(snap_swing(2.0), 1.0);
         assert_eq!(snap_swing(-1.0), 0.0);
+    }
+
+    #[test]
+    fn set_steps_resizes_every_channel() {
+        let mut p = Pattern::new(0, 3);
+        p.set_steps(32, 3);
+        assert!(p.data.iter().all(|d| d.steps.len() == 32));
+        p.data[1].steps[31] = 0.9;
+        p.set_steps(16, 3);
+        assert_eq!(p.steps, 16);
+        assert!(p.data.iter().all(|d| d.steps.len() == 16));
+        p.set_steps(64, 4);
+        assert_eq!(p.data.len(), 4);
+        assert!(p.data.iter().all(|d| d.steps.len() == 64));
     }
 
     #[test]

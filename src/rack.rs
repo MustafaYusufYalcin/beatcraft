@@ -26,6 +26,7 @@ impl App {
         let steps = self.project.patterns[pi].steps;
         let pat_len = self.project.patterns[pi].length_ticks();
         let play_step = if self.playing && !self.song_mode { Some((self.pos_ticks as u32 % pat_len) / STEP_TICKS) } else { None };
+        let mut new_steps: Option<usize> = None;
         // header: swing + steps
         ui.horizontal(|ui| {
             ui.label(RichText::new("Swing").size(11.0).color(col::DIM));
@@ -37,11 +38,8 @@ impl App {
             ui.label(RichText::new("Steps").size(11.0).color(col::DIM));
             for n in [16usize, 32, 64] {
                 if widgets::flat_button(ui, &n.to_string(), steps == n, 28.0, 18.0, col::ACCENT).clicked() {
-                    let nch = self.project.channels.len();
-                    let p = &mut self.project.patterns[pi];
-                    p.steps = n;
-                    p.ensure_channels(nch);
-                    self.mark();
+                    // Applied after the grid: the grid below is laid out for `steps` this frame.
+                    new_steps = Some(n);
                 }
             }
             ui.add_space(10.0);
@@ -250,6 +248,11 @@ impl App {
         });
         if let Some(ci) = preview {
             self.send(Cmd::Preview { ch: ci, key: ROOT_KEY });
+        }
+        if let Some(n) = new_steps {
+            let nch = self.project.channels.len();
+            self.project.patterns[pi].set_steps(n, nch);
+            self.mark();
         }
         if let Some(ci) = remove {
             self.project.remove_channel(ci);

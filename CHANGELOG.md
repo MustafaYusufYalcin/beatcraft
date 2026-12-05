@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed the app freezing (in the browser) or crashing when the channel rack's step count is lowered,
+  for example from 32 to 16 steps.
+
 ## 0.2.0 - 2026-11-24
 
 - Fixed `note.add` and `clip.add` crashing the CLI and MCP server on huge positions; both now return an

@@ -153,8 +153,7 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
                 return Err("count must be 16, 32 or 64".into());
             }
             let nch = p.channels.len();
-            p.patterns[i].steps = n;
-            p.patterns[i].ensure_channels(nch);
+            p.patterns[i].set_steps(n, nch);
             Ok(json!({"pattern": i, "steps": n}))
         }
         "step.set" | "step.fill" => {
