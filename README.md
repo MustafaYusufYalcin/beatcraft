@@ -51,6 +51,8 @@ BeatCraft is **early alpha**. Today it can:
 - **Write melodies:** a piano roll with drawing, moving, resizing and deleting notes, a velocity
   lane, ghost notes from other channels and quantize.
 - **Arrange:** a playlist with pattern clips you place, move, stretch and delete; pattern and song mode.
+- **Edit:** undo and redo for every change; select, cut, copy, paste, duplicate, move and transpose
+  notes and clips, on a snap grid you choose.
 - **Mix:** Master, 125 inserts and a Current track, ten effect slots per track, faders, pan, mute
   and solo, live meters; built-in low-pass filter, ping-pong delay, room reverb and soft limiter.
 - **Make sound:** eleven built-in instruments (kick, snare, clap, hats, tom, sub bass, saw lead,
@@ -59,7 +61,7 @@ BeatCraft is **early alpha**. Today it can:
 - **Automate:** 19 commands from the CLI and an MCP server.
 - **Run anywhere:** native on macOS, Windows and Linux, and in the browser (WebAssembly).
 
-Not yet: audio recording, sample loading, automation clips, undo, MIDI input, plugins.
+Not yet: audio recording, sample loading, automation clips, MIDI input, plugins.
 
 ## Getting started
 
@@ -121,7 +123,7 @@ The wiki lives in [docs/wiki](docs/wiki/Home.md):
 ## Roadmap
 
 1. Route every button in the app through the command layer, plus a JSON control channel to drive the running window.
-2. Sample channels (WAV/FLAC/MP3), undo, automation clips.
+2. Sample channels (WAV/FLAC/MP3), automation clips.
 3. MIDI input, audio recording, CLAP plugins.
 4. Saving and loading projects in the browser build.
 

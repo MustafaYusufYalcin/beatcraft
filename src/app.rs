@@ -1,21 +1,50 @@
 //! Main window: menu, transport toolbar, browser, and window management.
 
+use crate::edit::{self, History, Selection, Snap};
 use crate::engine::{self, Cmd, SharedRef};
 use crate::model::*;
 use crate::widgets::{self, col};
 use egui::{vec2, Align2, Color32, FontId, Key, RichText, Sense, Stroke};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, PartialEq)]
+/// A drag in the piano roll. `Move` carries the selected notes as they were when the
+/// drag began, so the whole selection moves by one offset without drifting.
+#[derive(Clone, PartialEq)]
 pub enum NoteDrag {
-    Move { idx: usize, grab_ticks: i64, grab_key: i32 },
+    Move { anchor: usize, grab_ticks: f32, grab_key: i32, orig: Vec<(usize, Note)> },
     Resize { idx: usize },
+    Marquee { from: egui::Pos2 },
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ClipDrag {
-    Move { idx: usize, grab_ticks: i64 },
+    Move { anchor: usize, grab_ticks: f32, grab_track: i64, orig: Vec<(usize, Clip)> },
     Resize { idx: usize },
+    Marquee { from: egui::Pos2 },
+}
+
+/// Which editor the edit shortcuts (copy, paste, delete, arrows) act on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Piano,
+    Playlist,
+}
+
+/// One edit-menu action, run on the focused editor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Delete,
+    SelectAll,
+    SelectNone,
+    Nudge(i64),
+    Transpose(i32),
+    Track(i64),
 }
 
 pub struct App {
@@ -50,6 +79,20 @@ pub struct App {
     pub clip_drag: Option<ClipDrag>,
     pub bar_px: f32,
     pub hint: String,
+    // editing
+    pub history: History,
+    pub focus: Focus,
+    pub snap: Snap,
+    pub playlist_snap: Snap,
+    pub note_sel: Selection,
+    pub note_sel_owner: (usize, usize),
+    pub clip_sel: Selection,
+    pub note_clipboard: Vec<Note>,
+    pub clip_clipboard: Vec<Clip>,
+    pub piano_cursor: u32,
+    pub playlist_cursor: (u32, usize),
+    sel_shape: (usize, usize),
+    clipboard_text: Option<String>,
     pub held_keys: Vec<(Key, u8)>,
     pub octave: i32,
     tap_times: Vec<f64>,
@@ -66,6 +109,7 @@ impl App {
         let project = Project::demo();
         let shared = std::sync::Arc::new(std::sync::Mutex::new(engine::Shared::new(project.clone())));
         let audio = engine::start_audio(shared.clone(), screenshot.is_none());
+        let history = History::new(&project);
         let mut app = Self {
             project,
             shared,
@@ -95,6 +139,19 @@ impl App {
             clip_drag: None,
             bar_px: 64.0,
             hint: "Welcome! Press Space to play the demo song.".into(),
+            history,
+            focus: Focus::Piano,
+            snap: Snap::Step,
+            playlist_snap: Snap::Bar,
+            note_sel: Selection::default(),
+            note_sel_owner: (0, 0),
+            clip_sel: Selection::default(),
+            note_clipboard: Vec::new(),
+            clip_clipboard: Vec::new(),
+            piano_cursor: 0,
+            playlist_cursor: (0, 0),
+            sel_shape: (0, 0),
+            clipboard_text: None,
             held_keys: Vec::new(),
             octave: 5,
             tap_times: Vec::new(),
@@ -106,6 +163,7 @@ impl App {
         if let Some(path) = &open {
             app.load(path);
         }
+        app.history.reset(&app.project);
         if app.screenshot.is_some() {
             // show something alive in the check picture
             app.playing = true;
@@ -122,6 +180,129 @@ impl App {
 
     pub fn mark(&mut self) {
         self.dirty = true;
+    }
+
+    /// Runs an edit-menu action on the focused editor.
+    pub fn edit(&mut self, a: EditAction) {
+        match a {
+            EditAction::Undo | EditAction::Redo => {
+                let p = if a == EditAction::Undo { self.history.undo(&self.project) } else { self.history.redo(&self.project) };
+                match p {
+                    Some(p) => {
+                        self.project = p;
+                        self.current_pattern = self.current_pattern.min(self.project.patterns.len().saturating_sub(1));
+                        self.selected_channel = self.selected_channel.min(self.project.channels.len().saturating_sub(1));
+                        self.note_sel.clear();
+                        self.clip_sel.clear();
+                        self.note_drag = None;
+                        self.clip_drag = None;
+                        self.send(Cmd::Panic);
+                        self.mark();
+                        self.hint = if a == EditAction::Undo { "Undo".into() } else { "Redo".into() };
+                    }
+                    None => self.hint = if a == EditAction::Undo { "Nothing to undo".into() } else { "Nothing to redo".into() },
+                }
+                return;
+            }
+            _ => {}
+        }
+        match self.focus {
+            Focus::Piano => self.edit_notes(a),
+            Focus::Playlist => self.edit_clips(a),
+        }
+        // the engine plays from its own copy; send it the edited project
+        self.mark();
+    }
+
+    fn edit_notes(&mut self, a: EditAction) {
+        let (pi, ci) = (self.current_pattern, self.selected_channel);
+        if ci >= self.project.channels.len() {
+            return;
+        }
+        if self.note_sel_owner != (pi, ci) {
+            self.note_sel.clear();
+            self.note_sel_owner = (pi, ci);
+        }
+        let snap = self.snap;
+        let notes = &mut self.project.patterns[pi].data[ci].notes;
+        self.note_sel.clamp(notes.len());
+        let had = !self.note_sel.is_empty();
+        match a {
+            EditAction::Copy | EditAction::Cut => {
+                if had {
+                    self.note_clipboard = edit::copy_selected(notes, &self.note_sel);
+                    self.clipboard_text = Some(format!("BeatCraft: {} notes", self.note_clipboard.len()));
+                    if a == EditAction::Cut {
+                        edit::remove_selected(notes, &self.note_sel);
+                        self.note_sel.clear();
+                    }
+                    self.hint = format!("{} {} note(s)", if a == EditAction::Cut { "Cut" } else { "Copied" }, self.note_clipboard.len());
+                }
+            }
+            EditAction::Paste => {
+                if !self.note_clipboard.is_empty() {
+                    self.note_sel = edit::paste_at(notes, &self.note_clipboard, self.piano_cursor);
+                    self.hint = format!("Pasted {} note(s)", self.note_clipboard.len());
+                }
+            }
+            EditAction::Duplicate if had => self.note_sel = edit::duplicate_selected(notes, &self.note_sel, if snap == Snap::Off { Snap::Step } else { snap }),
+            EditAction::Delete if had => {
+                edit::remove_selected(notes, &self.note_sel);
+                self.note_sel.clear();
+            }
+            EditAction::SelectAll => self.note_sel = Selection::all(notes.len()),
+            EditAction::SelectNone => self.note_sel.clear(),
+            EditAction::Nudge(dir) if had => edit::nudge_selected(notes, &self.note_sel, dir * snap.ticks() as i64),
+            EditAction::Transpose(semis) if had => {
+                edit::transpose_selected(notes, &self.note_sel, semis, crate::piano::LOW_KEY, crate::piano::HIGH_KEY - 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_clips(&mut self, a: EditAction) {
+        let snap = self.playlist_snap;
+        let clips = &mut self.project.clips;
+        self.clip_sel.clamp(clips.len());
+        let had = !self.clip_sel.is_empty();
+        match a {
+            EditAction::Copy | EditAction::Cut => {
+                if had {
+                    // keep each clip's track: paste moves in time only
+                    self.clip_clipboard = edit::copy_selected(clips, &self.clip_sel);
+                    self.clipboard_text = Some(format!("BeatCraft: {} clips", self.clip_clipboard.len()));
+                    if a == EditAction::Cut {
+                        edit::remove_selected(clips, &self.clip_sel);
+                        self.clip_sel.clear();
+                    }
+                    self.hint = format!("{} {} clip(s)", if a == EditAction::Cut { "Cut" } else { "Copied" }, self.clip_clipboard.len());
+                }
+            }
+            EditAction::Paste => {
+                if !self.clip_clipboard.is_empty() {
+                    self.clip_sel = edit::paste_at(clips, &self.clip_clipboard, self.playlist_cursor.0);
+                    self.hint = format!("Pasted {} clip(s)", self.clip_clipboard.len());
+                }
+            }
+            EditAction::Duplicate if had => self.clip_sel = edit::duplicate_selected(clips, &self.clip_sel, if snap == Snap::Off { Snap::Beat } else { snap }),
+            EditAction::Delete if had => {
+                edit::remove_selected(clips, &self.clip_sel);
+                self.clip_sel.clear();
+            }
+            EditAction::SelectAll => self.clip_sel = Selection::all(clips.len()),
+            EditAction::SelectNone => self.clip_sel.clear(),
+            EditAction::Nudge(dir) if had => edit::nudge_selected(clips, &self.clip_sel, dir * snap.ticks().max(STEP_TICKS) as i64),
+            EditAction::Track(dir) if had => {
+                let lo = self.clip_sel.indexes().iter().filter_map(|&i| clips.get(i)).map(|c| c.track as i64).min().unwrap_or(0);
+                let hi = self.clip_sel.indexes().iter().filter_map(|&i| clips.get(i)).map(|c| c.track as i64).max().unwrap_or(0);
+                // stay on the tracks the playlist shows
+                let by = edit::bounded_shift(dir, lo, hi, 0, crate::playlist::SHOWN_TRACKS as i64 - 1);
+                for &i in self.clip_sel.indexes() {
+                    clips[i].track = (clips[i].track as i64 + by) as usize;
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -214,6 +395,12 @@ impl App {
         self.current_pattern = 0;
         self.selected_channel = 0;
         self.selected_insert = 1;
+        // a different document: nothing to undo into, and old selections mean nothing here
+        self.history.reset(&self.project);
+        self.note_sel.clear();
+        self.clip_sel.clear();
+        self.note_drag = None;
+        self.clip_drag = None;
         self.mark();
     }
 
@@ -265,14 +452,47 @@ impl App {
     fn keyboard(&mut self, ctx: &egui::Context) {
         let typing = ctx.memory(|m| m.focused().is_some());
         let events = ctx.input(|i| i.events.clone());
+        // no edits mid-drag: a drag holds note and clip indexes that an edit would shift
+        let held = ctx.input(|i| i.pointer.any_down()) || self.note_drag.is_some() || self.clip_drag.is_some();
         for e in events {
+            if !typing && !held {
+                match e {
+                    egui::Event::Copy => self.edit(EditAction::Copy),
+                    egui::Event::Cut => self.edit(EditAction::Cut),
+                    egui::Event::Paste(_) => self.edit(EditAction::Paste),
+                    _ => {}
+                }
+            }
             if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = e {
+                if pressed && !typing && !held {
+                    // editing keys repeat while held
+                    let fine = modifiers.shift;
+                    let act = match key {
+                        Key::ArrowLeft => Some(EditAction::Nudge(-1)),
+                        Key::ArrowRight => Some(EditAction::Nudge(1)),
+                        Key::ArrowUp if self.focus == Focus::Piano => Some(EditAction::Transpose(if fine { 12 } else { 1 })),
+                        Key::ArrowDown if self.focus == Focus::Piano => Some(EditAction::Transpose(if fine { -12 } else { -1 })),
+                        Key::ArrowUp => Some(EditAction::Track(-1)),
+                        Key::ArrowDown => Some(EditAction::Track(1)),
+                        Key::Z if modifiers.command && modifiers.shift => Some(EditAction::Redo),
+                        Key::Z if modifiers.command => Some(EditAction::Undo),
+                        Key::Y if modifiers.command => Some(EditAction::Redo),
+                        _ => None,
+                    };
+                    if let Some(a) = act {
+                        self.edit(a);
+                        continue;
+                    }
+                }
                 if repeat {
                     continue;
                 }
                 if pressed && modifiers.command {
-                    if key == Key::S {
-                        self.save();
+                    match key {
+                        Key::S => self.save(),
+                        Key::D if !typing && !held => self.edit(EditAction::Duplicate),
+                        Key::A if !typing && !held => self.edit(EditAction::SelectAll),
+                        _ => {}
                     }
                     continue;
                 }
@@ -281,6 +501,8 @@ impl App {
                 }
                 if pressed {
                     match key {
+                        Key::Delete | Key::Backspace if !held => self.edit(EditAction::Delete),
+                        Key::Escape if !held => self.edit(EditAction::SelectNone),
                         Key::Space => self.toggle_play(),
                         Key::F5 => self.show_rack = !self.show_rack,
                         Key::F6 => self.show_rack = !self.show_rack,
@@ -350,6 +572,38 @@ impl App {
                         self.export();
                         ui.close();
                     }
+                });
+                ui.menu_button("EDIT", |ui| {
+                    let cmd = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "⌘" } else { "Ctrl+" };
+                    let items: [(&str, String, EditAction, bool); 9] = [
+                        ("Undo", format!("{cmd}Z"), EditAction::Undo, self.history.can_undo() || self.dirty),
+                        ("Redo", format!("{cmd}⇧Z"), EditAction::Redo, self.history.can_redo()),
+                        ("Cut", format!("{cmd}X"), EditAction::Cut, true),
+                        ("Copy", format!("{cmd}C"), EditAction::Copy, true),
+                        ("Paste", format!("{cmd}V"), EditAction::Paste, true),
+                        ("Duplicate", format!("{cmd}D"), EditAction::Duplicate, true),
+                        ("Delete", "Del".into(), EditAction::Delete, true),
+                        ("Select all", format!("{cmd}A"), EditAction::SelectAll, true),
+                        ("Select none", "Esc".into(), EditAction::SelectNone, true),
+                    ];
+                    for (i, (label, keys, a, enabled)) in items.into_iter().enumerate() {
+                        if i == 2 || i == 6 {
+                            ui.separator();
+                        }
+                        if ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(keys)).clicked() {
+                            self.edit(a);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(match self.focus {
+                            Focus::Piano => "Acts on: piano roll",
+                            Focus::Playlist => "Acts on: playlist",
+                        })
+                        .size(10.0)
+                        .color(col::DIM),
+                    );
                 });
                 ui.menu_button("ADD", |ui| {
                     for k in InstKind::ALL {
@@ -637,8 +891,14 @@ impl App {
                 ("Z S X D C … / Q 2 W 3 E …", "Play the selected channel from the computer keyboard"),
                 ("- / =", "Keyboard octave down / up"),
                 ("⌘S", "Save"),
+                ("⌘Z / ⌘⇧Z", "Undo / redo"),
+                ("⌘X ⌘C ⌘V ⌘D", "Cut / copy / paste / duplicate the selection"),
+                ("⌘A · Esc · Del", "Select all · select none · delete the selection"),
+                ("← → / ↑ ↓", "Move the selection on the grid / transpose notes or move clips a track (⇧ = octave)"),
                 ("Piano roll", "Click: add note · drag: move · drag end: length · right click: delete"),
+                ("", "⌘-drag: select an area · ⇧-click: add to the selection · drag a selected note: move them all"),
                 ("Playlist", "Click: place pattern · drag: move · drag end: length · right click: delete"),
+                ("", "⌘-drag: select an area · ⇧-click: add to the selection"),
                 ("Knobs", "Drag up/down · Shift = fine · double click = reset"),
             ] {
                 ui.horizontal(|ui| {
@@ -721,6 +981,22 @@ impl eframe::App for App {
         }
         self.selected_channel = self.selected_channel.min(n.saturating_sub(1));
         self.current_pattern = self.current_pattern.min(self.project.patterns.len().saturating_sub(1));
+        // one undo step per finished edit: wait while a button is held or a field is focused
+        // selections hold indexes: forget them when channels or patterns are added or removed
+        let shape = (self.project.channels.len(), self.project.patterns.len());
+        if shape != self.sel_shape {
+            self.sel_shape = shape;
+            self.note_sel.clear();
+        }
+        if let Some(t) = self.clipboard_text.take() {
+            // the paste shortcut only arrives when the system clipboard holds text
+            ctx.copy_text(t);
+        }
+        let arrows = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+        let busy = ctx.input(|i| i.pointer.any_down() || arrows.iter().any(|k| i.key_down(*k))) || ctx.memory(|m| m.focused().is_some());
+        if !busy {
+            self.history.settle(&self.project);
+        }
         self.push_to_engine();
         if self.playing || self.screenshot.is_some() {
             ctx.request_repaint();

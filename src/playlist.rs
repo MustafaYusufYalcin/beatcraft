@@ -1,14 +1,16 @@
 //! Playlist: arrange pattern clips on tracks.
 
-use crate::app::{App, ClipDrag};
+use crate::app::{App, ClipDrag, Focus};
+use crate::edit::{self, Selection};
 use crate::model::*;
+use crate::piano::snap_box;
 use crate::widgets::{self, col};
 use egui::{pos2, vec2, Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind};
 
 const TRACK_H: f32 = 46.0;
 const HEADER_W: f32 = 120.0;
 const RULER_H: f32 = 20.0;
-const SHOWN_TRACKS: usize = 24;
+pub const SHOWN_TRACKS: usize = 24;
 
 impl App {
     pub fn playlist(&mut self, ctx: &egui::Context) {
@@ -22,6 +24,9 @@ impl App {
             tb.label(RichText::new("Brush:").size(11.0).color(col::DIM));
             let pc = widgets::rgb(self.project.patterns[self.current_pattern].color);
             tb.label(RichText::new(format!("▦ {}", self.project.patterns[self.current_pattern].name)).color(pc));
+            tb.add_space(12.0);
+            tb.label(RichText::new("Snap").size(11.0).color(col::DIM));
+            snap_box(&mut tb, "pl_snap", &mut self.playlist_snap);
             tb.add_space(12.0);
             tb.label(RichText::new("Zoom").size(11.0).color(col::DIM));
             tb.add(egui::Slider::new(&mut self.bar_px, 24.0..=160.0).show_value(false));
@@ -86,6 +91,7 @@ impl App {
                         vec2(c.len as f32 * tick_px - 1.0, TRACK_H - 3.0),
                     )
                 };
+                self.clip_sel.clamp(self.project.clips.len());
                 for (i, c) in self.project.clips.iter().enumerate() {
                     if c.track >= SHOWN_TRACKS {
                         continue;
@@ -93,7 +99,7 @@ impl App {
                     let Some(pat) = self.project.patterns.get(c.pattern) else { continue };
                     let r = clip_rect(c);
                     let pc = widgets::rgb(pat.color);
-                    let dragging = matches!(self.clip_drag, Some(ClipDrag::Move { idx, .. }) | Some(ClipDrag::Resize { idx }) if idx == i);
+                    let dragging = self.clip_sel.contains(i) || matches!(self.clip_drag, Some(ClipDrag::Resize { idx }) if idx == i);
                     p.rect_filled(r, 3.0, widgets::shade(pc, 0.42));
                     let title = Rect::from_min_size(r.min, vec2(r.width(), 13.0));
                     p.rect_filled(title, 3.0, widgets::shade(pc, 0.8));
@@ -170,63 +176,121 @@ impl App {
                         // track header: nothing yet
                     } else {
                         let track = (((pos.y - grid.top()) / TRACK_H).floor() as usize).min(SHOWN_TRACKS - 1);
+                        let snap = self.playlist_snap;
+                        let (cmd_held, shift_held) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                         let start_drag = resp.drag_started_by(PointerButton::Primary);
                         if start_drag || resp.clicked() {
+                            // a drag is detected after the pointer has moved: aim at where it was pressed
+                            let pos = if start_drag { ui.input(|i| i.pointer.press_origin()).unwrap_or(pos) } else { pos };
+                            let track = (((pos.y - grid.top()) / TRACK_H).floor().max(0.0) as usize).min(SHOWN_TRACKS - 1);
+                            self.focus = Focus::Playlist;
+                            self.playlist_cursor = (snap.floor(to_tick(pos.x)), track);
                             match hit(&self.project.clips, pos) {
                                 Some((i, edge)) => {
+                                    if shift_held {
+                                        if !start_drag || !self.clip_sel.contains(i) {
+                                            self.clip_sel.toggle(i);
+                                        }
+                                    } else if !self.clip_sel.contains(i) {
+                                        self.clip_sel = Selection::from(vec![i]);
+                                    }
+                                    let c = self.project.clips[i];
                                     if start_drag {
-                                        let c = self.project.clips[i];
-                                        self.clip_drag =
-                                            Some(if edge { ClipDrag::Resize { idx: i } } else { ClipDrag::Move { idx: i, grab_ticks: to_tick(pos.x) as i64 - c.start as i64 } });
+                                        self.clip_drag = Some(if edge {
+                                            ClipDrag::Resize { idx: i }
+                                        } else {
+                                            let orig = self.clip_sel.indexes().iter().filter_map(|&j| self.project.clips.get(j).map(|m| (j, *m))).collect();
+                                            ClipDrag::Move { anchor: i, grab_ticks: to_tick(pos.x) - c.start as f32, grab_track: track as i64 - c.track as i64, orig }
+                                        });
                                     } else {
                                         // clicking a clip selects its pattern
-                                        self.current_pattern = self.project.clips[i].pattern;
+                                        self.current_pattern = c.pattern;
+                                    }
+                                }
+                                None if cmd_held || shift_held => {
+                                    if !shift_held {
+                                        self.clip_sel.clear();
+                                    }
+                                    if start_drag {
+                                        self.clip_drag = Some(ClipDrag::Marquee { from: pos });
                                     }
                                 }
                                 None => {
                                     let pat = self.current_pattern;
                                     let len = self.project.patterns[pat].length_ticks();
-                                    let start = snap_bar(to_tick(pos.x));
-                                    self.project.clips.push(Clip { track, pattern: pat, start, len });
+                                    let start = snap.floor(to_tick(pos.x));
+                                    let clip = Clip { track, pattern: pat, start, len };
+                                    self.project.clips.push(clip);
+                                    let i = self.project.clips.len() - 1;
+                                    self.clip_sel = Selection::from(vec![i]);
                                     if start_drag {
-                                        self.clip_drag = Some(ClipDrag::Move { idx: self.project.clips.len() - 1, grab_ticks: (to_tick(pos.x) - start as f32) as i64 });
+                                        self.clip_drag = Some(ClipDrag::Move { anchor: i, grab_ticks: to_tick(pos.x) - start as f32, grab_track: 0, orig: vec![(i, clip)] });
                                     }
                                     self.mark();
                                 }
                             }
                         }
                         if resp.secondary_clicked() {
+                            self.focus = Focus::Playlist;
                             if let Some((i, _)) = hit(&self.project.clips, pos) {
-                                self.project.clips.remove(i);
+                                if self.clip_sel.contains(i) {
+                                    edit::remove_selected(&mut self.project.clips, &self.clip_sel);
+                                } else {
+                                    self.project.clips.remove(i);
+                                }
+                                self.clip_sel.clear();
                                 self.mark();
                             }
                         }
                         if resp.dragged_by(PointerButton::Primary) {
-                            match self.clip_drag {
-                                Some(ClipDrag::Move { idx, grab_ticks }) => {
-                                    let t = (to_tick(pos.x) as i64 - grab_ticks).max(0) as f32;
-                                    let start = ((t / bar_ticks).round() as u32) * bar_ticks as u32;
-                                    if let Some(c) = self.project.clips.get_mut(idx) {
-                                        if c.start != start || c.track != track {
-                                            c.start = start;
-                                            c.track = track;
-                                            self.dirty = true;
+                            match self.clip_drag.clone() {
+                                Some(ClipDrag::Move { anchor, grab_ticks, grab_track, orig }) => {
+                                    if let Some(&(_, a)) = orig.iter().find(|(j, _)| *j == anchor) {
+                                        let target = snap.round(to_tick(pos.x) - grab_ticks) as i64;
+                                        let first = orig.iter().map(|(_, c)| c.start as i64).min().unwrap_or(0);
+                                        let last = orig.iter().map(|(_, c)| (c.start + c.len) as i64).max().unwrap_or(0);
+                                        let dt = edit::bounded_shift(target - a.start as i64, first, last, 0, MAX_TICKS as i64);
+                                        let lo = orig.iter().map(|(_, c)| c.track as i64).min().unwrap_or(0);
+                                        let hi = orig.iter().map(|(_, c)| c.track as i64).max().unwrap_or(0);
+                                        let dtr = edit::bounded_shift(track as i64 - grab_track - a.track as i64, lo, hi, 0, SHOWN_TRACKS as i64 - 1);
+                                        for (j, c0) in &orig {
+                                            if let Some(c) = self.project.clips.get_mut(*j) {
+                                                let (start, tr) = ((c0.start as i64 + dt) as u32, (c0.track as i64 + dtr) as usize);
+                                                if c.start != start || c.track != tr {
+                                                    c.start = start;
+                                                    c.track = tr;
+                                                    self.dirty = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 Some(ClipDrag::Resize { idx }) => {
                                     if let Some(c) = self.project.clips.get_mut(idx) {
-                                        let end = ((to_tick(pos.x) / (bar_ticks / 4.0)).round() as u32) * (bar_ticks as u32 / 4);
-                                        let len = end.saturating_sub(c.start).max(bar_ticks as u32 / 4);
+                                        let g = snap.ticks().max(STEP_TICKS);
+                                        let end = ((to_tick(pos.x) / g as f32).round() as u32) * g;
+                                        let len = end.saturating_sub(c.start).max(g);
                                         if len != c.len {
                                             c.len = len;
                                             self.dirty = true;
                                         }
                                     }
                                 }
+                                Some(ClipDrag::Marquee { from }) => {
+                                    let (t0, t1) = (to_tick(from.x.min(pos.x)) as u32, to_tick(from.x.max(pos.x)) as u32 + 1);
+                                    let tr = |y: f32| (((y - grid.top()) / TRACK_H).floor().max(0.0) as usize).min(SHOWN_TRACKS - 1);
+                                    self.clip_sel = edit::clips_in_rect(&self.project.clips, t0, t1, tr(from.y.min(pos.y)), tr(from.y.max(pos.y)));
+                                }
                                 None => {}
                             }
                         }
+                    }
+                }
+                if let Some(ClipDrag::Marquee { from }) = &self.clip_drag {
+                    if let Some(cur) = ui.input(|i| i.pointer.latest_pos()) {
+                        let r = egui::Rect::from_two_pos(*from, cur);
+                        p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0xf2, 0xc9, 0x6b, 28));
+                        p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xf2, 0xc9, 0x6b)), StrokeKind::Inside);
                     }
                 }
                 if resp.drag_stopped() {

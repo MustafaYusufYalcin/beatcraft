@@ -1,14 +1,15 @@
 //! Piano roll editor for the selected channel in the current pattern.
 
-use crate::app::{App, NoteDrag};
+use crate::app::{App, Focus, NoteDrag};
+use crate::edit::{self, Selection, Snap};
 use crate::engine::Cmd;
 use crate::model::*;
 use crate::widgets::{self, col};
 use egui::{pos2, vec2, Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind};
 
 const KEY_H: f32 = 11.0;
-const LOW_KEY: u8 = 24;
-const HIGH_KEY: u8 = 108;
+pub const LOW_KEY: u8 = 24;
+pub const HIGH_KEY: u8 = 108;
 const KEYB_W: f32 = 46.0;
 const VEL_H: f32 = 56.0;
 
@@ -45,10 +46,15 @@ impl App {
             });
             ui.label(RichText::new("Zoom").size(11.0).color(col::DIM));
             ui.add(egui::Slider::new(&mut self.piano_zoom, 0.5..=2.5).show_value(false));
-            ui.label(RichText::new("Snap: 1/16 step").size(11.0).color(col::DIM));
-            if ui.button("Quantize").on_hover_text("Snap all note starts to the step grid").clicked() {
-                for n in &mut self.project.patterns[pi].data[ci].notes {
-                    n.start = (n.start + STEP_TICKS / 2) / STEP_TICKS * STEP_TICKS;
+            ui.label(RichText::new("Snap").size(11.0).color(col::DIM));
+            snap_box(ui, "pr_snap", &mut self.snap);
+            if ui.button("Quantize").on_hover_text("Snap note starts to the grid (the selected notes, or all)").clicked() {
+                let snap = if self.snap == Snap::Off { Snap::Step } else { self.snap };
+                let sel = self.note_sel.clone();
+                for (i, n) in self.project.patterns[pi].data[ci].notes.iter_mut().enumerate() {
+                    if sel.is_empty() || sel.contains(i) {
+                        n.start = snap.round(n.start as f32);
+                    }
                 }
                 self.mark();
             }
@@ -132,6 +138,11 @@ impl App {
                 }
             }
             // notes
+            if self.note_sel_owner != (pi, ci) {
+                self.note_sel.clear();
+                self.note_sel_owner = (pi, ci);
+            }
+            self.note_sel.clamp(self.project.patterns[pi].data[ci].notes.len());
             let notes = &self.project.patterns[pi].data[ci].notes;
             let note_rect =
                 |n: &Note| Rect::from_min_size(pos2(grid.left() + n.start as f32 * tick_px, key_y(n.key) + 0.5), vec2((n.len as f32 * tick_px - 1.0).max(3.0), KEY_H - 1.0));
@@ -140,9 +151,10 @@ impl App {
                     continue;
                 }
                 let r = note_rect(n);
-                let active = matches!(self.note_drag, Some(NoteDrag::Move { idx, .. }) | Some(NoteDrag::Resize { idx }) if idx == i);
-                p.rect_filled(r, 2.0, widgets::shade(ccol, 0.6 + 0.4 * n.vel));
-                p.rect_stroke(r, 2.0, Stroke::new(1.0_f32, if active { Color32::WHITE } else { widgets::shade(ccol, 0.4) }), StrokeKind::Inside);
+                let sel = self.note_sel.contains(i);
+                let fill = if sel { Color32::from_rgb(0xf2, 0xc9, 0x6b) } else { widgets::shade(ccol, 0.6 + 0.4 * n.vel) };
+                p.rect_filled(r, 2.0, fill);
+                p.rect_stroke(r, 2.0, Stroke::new(1.0_f32, if sel { Color32::WHITE } else { widgets::shade(ccol, 0.4) }), StrokeKind::Inside);
                 if r.width() > 26.0 {
                     p.text(r.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, key_name(n.key), FontId::proportional(8.5), col::DARKER);
                 }
@@ -171,7 +183,8 @@ impl App {
                     }
                 }
             }
-            let snap = |t: f32| ((t / STEP_TICKS as f32).floor() as u32) * STEP_TICKS;
+            let snap = self.snap;
+            let (cmd_held, shift_held) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
             if let Some(pos) = resp.interact_pointer_pos() {
                 if pos.x < grid.left() {
                     if resp.clicked() {
@@ -180,25 +193,49 @@ impl App {
                 } else {
                     let start_drag = resp.drag_started_by(PointerButton::Primary);
                     if start_drag || resp.clicked() {
-                        match hit(&self.project.patterns[pi].data[ci].notes, pos) {
+                        // a drag is detected after the pointer has moved: aim at where it was pressed
+                        let pos = if start_drag { ui.input(|i| i.pointer.press_origin()).unwrap_or(pos) } else { pos };
+                        self.focus = Focus::Piano;
+                        self.piano_cursor = snap.floor(to_tick(pos.x));
+                        let notes = &self.project.patterns[pi].data[ci].notes;
+                        match hit(notes, pos) {
                             Some((i, edge)) => {
+                                if shift_held {
+                                    // shift-click toggles; shift-drag adds the note and moves the selection
+                                    if !start_drag || !self.note_sel.contains(i) {
+                                        self.note_sel.toggle(i);
+                                    }
+                                } else if !self.note_sel.contains(i) {
+                                    self.note_sel = Selection::from(vec![i]);
+                                }
                                 if start_drag {
-                                    let n = self.project.patterns[pi].data[ci].notes[i];
+                                    let n = notes[i];
                                     self.note_drag = Some(if edge {
                                         NoteDrag::Resize { idx: i }
                                     } else {
-                                        NoteDrag::Move { idx: i, grab_ticks: to_tick(pos.x) as i64 - n.start as i64, grab_key: to_key(pos.y) as i32 - n.key as i32 }
+                                        let orig = self.note_sel.indexes().iter().filter_map(|&j| notes.get(j).map(|m| (j, *m))).collect();
+                                        NoteDrag::Move { anchor: i, grab_ticks: to_tick(pos.x) - n.start as f32, grab_key: to_key(pos.y) as i32 - n.key as i32, orig }
                                     });
+                                }
+                            }
+                            None if cmd_held || shift_held => {
+                                if !shift_held {
+                                    self.note_sel.clear();
+                                }
+                                if start_drag {
+                                    self.note_drag = Some(NoteDrag::Marquee { from: pos });
                                 }
                             }
                             None => {
                                 let key = to_key(pos.y);
-                                let start = snap(to_tick(pos.x));
+                                let start = snap.floor(to_tick(pos.x));
+                                let note = Note { key, start, len: self.last_note_len, vel: 0.8 };
                                 let notes = &mut self.project.patterns[pi].data[ci].notes;
-                                notes.push(Note { key, start, len: self.last_note_len, vel: 0.8 });
+                                notes.push(note);
                                 let i = notes.len() - 1;
+                                self.note_sel = Selection::from(vec![i]);
                                 if start_drag {
-                                    self.note_drag = Some(NoteDrag::Move { idx: i, grab_ticks: (to_tick(pos.x) - start as f32) as i64, grab_key: 0 });
+                                    self.note_drag = Some(NoteDrag::Move { anchor: i, grab_ticks: to_tick(pos.x) - start as f32, grab_key: 0, orig: vec![(i, note)] });
                                 }
                                 self.send(Cmd::Preview { ch: ci, key });
                                 self.mark();
@@ -206,39 +243,68 @@ impl App {
                         }
                     }
                     if resp.secondary_clicked() {
-                        if let Some((i, _)) = hit(&self.project.patterns[pi].data[ci].notes, pos) {
-                            self.project.patterns[pi].data[ci].notes.remove(i);
+                        self.focus = Focus::Piano;
+                        let notes = &mut self.project.patterns[pi].data[ci].notes;
+                        if let Some((i, _)) = hit(notes, pos) {
+                            if self.note_sel.contains(i) {
+                                edit::remove_selected(notes, &self.note_sel);
+                            } else {
+                                notes.remove(i);
+                            }
+                            self.note_sel.clear();
                             self.mark();
                         }
                     }
                     if resp.dragged_by(PointerButton::Primary) {
-                        match self.note_drag {
-                            Some(NoteDrag::Move { idx, grab_ticks, grab_key }) => {
-                                let t = (to_tick(pos.x) as i64 - grab_ticks).max(0) as f32;
-                                let start = ((t / STEP_TICKS as f32).round() as u32) * STEP_TICKS;
-                                let key = (to_key(pos.y) as i32 - grab_key).clamp(LOW_KEY as i32, HIGH_KEY as i32 - 1) as u8;
-                                let old_key = self.project.patterns[pi].data[ci].notes.get(idx).map(|n| n.key);
-                                if let Some(ok) = old_key {
-                                    if ok != key {
-                                        self.send(Cmd::Preview { ch: ci, key });
+                        match self.note_drag.clone() {
+                            Some(NoteDrag::Move { anchor, grab_ticks, grab_key, orig }) => {
+                                if let Some(&(_, a)) = orig.iter().find(|(j, _)| *j == anchor) {
+                                    let target = snap.round(to_tick(pos.x) - grab_ticks) as i64;
+                                    let first = orig.iter().map(|(_, n)| n.start as i64).min().unwrap_or(0);
+                                    let last = orig.iter().map(|(_, n)| (n.start + n.len) as i64).max().unwrap_or(0);
+                                    let dt = edit::bounded_shift(target - a.start as i64, first, last, 0, MAX_TICKS as i64);
+                                    let lo = orig.iter().map(|(_, n)| n.key as i64).min().unwrap_or(0);
+                                    let hi = orig.iter().map(|(_, n)| n.key as i64).max().unwrap_or(0);
+                                    let want = (to_key(pos.y) as i32 - grab_key - a.key as i32) as i64;
+                                    let dk = edit::bounded_shift(want, lo, hi, LOW_KEY as i64, HIGH_KEY as i64 - 1) as i32;
+                                    let notes = &mut self.project.patterns[pi].data[ci].notes;
+                                    let old_key = notes.get(anchor).map(|n| n.key);
+                                    for (j, n0) in &orig {
+                                        if let Some(n) = notes.get_mut(*j) {
+                                            n.start = (n0.start as i64 + dt) as u32;
+                                            n.key = (n0.key as i32 + dk) as u8;
+                                        }
                                     }
-                                    let n = &mut self.project.patterns[pi].data[ci].notes[idx];
-                                    n.start = start;
-                                    n.key = key;
+                                    let new_key = (a.key as i32 + dk) as u8;
+                                    if old_key.is_some_and(|k| k != new_key) {
+                                        self.send(Cmd::Preview { ch: ci, key: new_key });
+                                    }
                                     self.mark();
                                 }
                             }
                             Some(NoteDrag::Resize { idx }) => {
                                 if let Some(n) = self.project.patterns[pi].data[ci].notes.get_mut(idx) {
-                                    let end = ((to_tick(pos.x) / STEP_TICKS as f32).round() as u32) * STEP_TICKS;
-                                    n.len = end.saturating_sub(n.start).max(STEP_TICKS / 2);
+                                    let end = snap.round(to_tick(pos.x));
+                                    n.len = end.saturating_sub(n.start).max(snap.ticks().clamp(1, STEP_TICKS / 2));
                                     self.last_note_len = n.len;
                                     self.mark();
                                 }
                             }
+                            Some(NoteDrag::Marquee { from }) => {
+                                let (t0, t1) = (to_tick(from.x.min(pos.x)) as u32, to_tick(from.x.max(pos.x)) as u32 + 1);
+                                let (k_hi, k_lo) = (to_key(from.y.min(pos.y)), to_key(from.y.max(pos.y)));
+                                self.note_sel = edit::notes_in_rect(&self.project.patterns[pi].data[ci].notes, t0, t1, k_lo, k_hi);
+                            }
                             None => {}
                         }
                     }
+                }
+            }
+            if let Some(NoteDrag::Marquee { from }) = &self.note_drag {
+                if let Some(cur) = ui.input(|i| i.pointer.latest_pos()) {
+                    let r = Rect::from_two_pos(*from, cur);
+                    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0xf2, 0xc9, 0x6b, 28));
+                    p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xf2, 0xc9, 0x6b)), StrokeKind::Inside);
                 }
             }
             if resp.drag_stopped() {
@@ -272,4 +338,13 @@ impl App {
             }
         }
     }
+}
+
+/// Snap grid picker shared by the piano roll and the playlist.
+pub fn snap_box(ui: &mut egui::Ui, id: &str, snap: &mut Snap) {
+    egui::ComboBox::from_id_salt(id).selected_text(snap.label()).width(92.0).show_ui(ui, |ui| {
+        for s in Snap::ALL {
+            ui.selectable_value(snap, s, s.label());
+        }
+    });
 }

@@ -23,7 +23,7 @@ BeatCraft is **early alpha**. Today it can:
 - run 19 commands from the CLI and an MCP server;
 - run natively on macOS, Windows and Linux, and in the browser (WebAssembly).
 
-Not yet: audio recording, sample loading, automation clips, undo, MIDI input, plugins. The app's
+Not yet: audio recording, sample loading, automation clips, MIDI input, plugins. The app's
 buttons do not go through the command layer yet, and there is no way to drive the running window
 from outside.
 

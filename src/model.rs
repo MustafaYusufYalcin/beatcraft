@@ -159,7 +159,7 @@ impl InstKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SynthParams {
     pub attack: f32,
     pub decay: f32,
@@ -176,7 +176,7 @@ impl Default for SynthParams {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Channel {
     pub name: String,
     pub kind: InstKind,
@@ -228,13 +228,13 @@ pub struct Note {
     pub vel: f32,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ChannelPattern {
     pub steps: Vec<f32>, // velocity, 0 = off
     pub notes: Vec<Note>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Pattern {
     pub name: String,
     pub steps: usize,
@@ -285,7 +285,7 @@ pub struct Clip {
     pub len: u32,   // ticks
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Insert {
     pub name: String,
     pub volume: f32,
@@ -334,7 +334,7 @@ impl Insert {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Project {
     pub name: String,
     pub tempo: f32,

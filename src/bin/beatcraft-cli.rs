@@ -3,6 +3,9 @@
 #[path = "../commands.rs"]
 mod commands;
 #[allow(dead_code)]
+#[path = "../edit.rs"]
+mod edit;
+#[allow(dead_code)]
 #[path = "../engine.rs"]
 mod engine;
 #[allow(dead_code)]

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Undo and redo for every edit in the app (⌘Z / ⌘⇧Z, or Ctrl on Windows and Linux), from an Edit menu
+  too. A drag or a typed name is one step.
+- Select notes in the piano roll and clips in the playlist: click, ⇧-click to add, ⌘-drag for an
+  area. Drag a selected item to move the whole selection.
+- Cut, copy, paste, duplicate and delete the selection; ← → move it along the grid, ↑ ↓ transpose
+  notes (⇧ for an octave) or move clips between tracks.
+- A snap grid picker in the piano roll and the playlist (bar, beat, 1/8, 1/16, 1/16 triplet, 1/32 or
+  none); Quantize uses it and only touches the selected notes when there is a selection.
+- Fixed fast drags in the piano roll and playlist placing a new note or clip instead of moving the one
+  under the pointer.
 - Fixed the app freezing (in the browser) or crashing when the channel rack's step count is lowered,
   for example from 32 to 16 steps.
 
