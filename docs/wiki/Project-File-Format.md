@@ -140,8 +140,12 @@ Fields marked *optional* may be missing; the default is in brackets.
 | `drive` | number | *optional* Soft clipper amount 0 to 1 [0.35] |
 | `chorus` | number | *optional* Stereo chorus amount 0 to 1 [0.35] |
 | `stereo_sep` | number | *optional* -1 (mono) to 1 (wide), 0 is normal [0] |
+| `phaser` | number | *optional* Phaser amount 0 to 1 [0.5] |
+| `flanger` | number | *optional* Flanger amount 0 to 1 [0.5] |
+| `gate_threshold_db` | number | *optional* Noise gate threshold in dB, -80 to 0 [-40] |
+| `invert` | boolean | *optional* Flips the polarity of the track's output, with or without effects [`false`] |
 | `eq_low`, `eq_mid`, `eq_high` | number | *optional* 3-band EQ gains in dB, -12 to 12 [0] |
-| `slots` | array of 10 | Each is `null` or one of `"Eq"`, `"Filter"`, `"Drive"`, `"Chorus"`, `"Delay"`, `"Reverb"`, `"Compressor"` or `"Limiter"` |
+| `slots` | array of 10 | Each is `null` or one of `"Eq"`, `"Filter"`, `"Drive"`, `"Chorus"`, `"Delay"`, `"Reverb"`, `"Compressor"`, `"Limiter"`, `"Phaser"`, `"Flanger"` or `"Gate"` |
 | `slot_enabled` | array of 10 | *optional* A slot that is off is skipped [all `true`] |
 | `slot_mix` | array of 10 | *optional* Per-slot mix, 0 to 1 [all 1] |
 | `compressor` | Compressor | *optional* The compressor settings (see below). Written by BeatCraft; an old file's `comp` amount is turned into these on load |
@@ -175,7 +179,7 @@ never writes it.
 | `name` | string | Shown in the automation list |
 | `target` | string or object | `"MasterVolume"`, or an object such as `{"MixerVolume": 3}`, `{"MixerCutoff": 3}`, `{"MixerDelay": 3}`, `{"MixerReverb": 3}` or `{"ChannelVolume": 0}`, `"Tempo"`, `{"ChannelPan": 0}` or `{"ChannelCutoff": 0}`, where the number is the mixer track or channel index |
 | `color` | `[r, g, b]` | Three numbers 0 to 255 |
-| `points` | array of `{"tick", "value"}` | Breakpoints: `tick` in song ticks, `value` in the target's own range |
+| `points` | array of `{"tick", "value"}` | Breakpoints: `tick` in song ticks, `value` in the target's own range; each may also carry a `shape` (see AutoPoint below) |
 | `muted` | boolean | *optional* [`false`] |
 
 ### AutomationClip
@@ -186,8 +190,16 @@ never writes it.
 | `start` | number | First tick in the song |
 | `len` | number | Length in ticks, at least 1; the clip ends by tick 384000 |
 | `target` | string or object | As for an AutomationLane. A clip whose channel is missing is dropped on load |
-| `points` | array of `{"tick", "value"}` | Breakpoints: `tick` from the clip's start (0 to `len`), `value` 0 to 1, straight lines between them. At most 4096 |
+| `points` | array of `{"tick", "value"}` | Breakpoints: `tick` from the clip's start (0 to `len`), `value` 0 to 1, joined by the shape of each point. At most 4096 |
 | `muted` | boolean | *optional* [`false`] |
+
+### AutoPoint
+
+| Field | Type | Meaning |
+|---|---|---|
+| `tick` | number | Position in ticks |
+| `value` | number | The value |
+| `shape` | string | *optional* How the segment that starts at this point reaches the next one: `"Linear"` (a straight line), `"Hold"` (the value stays and jumps at the next point) or `"Smooth"` (smoothstep). Only written when it is not `"Linear"`; a point without it is linear [`"Linear"`] |
 
 Where an automation clip covers the playhead it wins over an automation lane with the same target.
 A `Tempo` value maps 0 to 1 onto 20 to 400 BPM, a `ChannelPan` value onto hard left to hard right.
@@ -274,10 +286,10 @@ rules, in order:
 **Mixer**
 - `mixer` is cut or padded with fresh default tracks to exactly 127 entries. Each has exactly 10
   slots (padded with empty ones).
-- `volume`, `lowpass`, `delay`, `reverb`, `drive`, `chorus`, `send_amount` and each `slot_mix` are clamped
+- `volume`, `lowpass`, `delay`, `reverb`, `drive`, `chorus`, `phaser`, `flanger`, `send_amount` and each `slot_mix` are clamped
   to 0 to 1 and `pan` and `stereo_sep` to -1 to 1. A value that is not finite is replaced by that
   track's default (volume 0.8, pan 0, lowpass 1, delay 0, reverb 0, stereo 0, `send_amount` 0).
-- `eq_low`, `eq_mid` and `eq_high` are clamped to -12 to 12 dB, and `filter_reso` to 0 to 0.9 and
+- `gate_threshold_db` is clamped to -80 to 0 dB (not finite becomes -40), `eq_low`, `eq_mid` and `eq_high` are clamped to -12 to 12 dB, and `filter_reso` to 0 to 0.9 and
   `delay_feedback` to 0 to 0.88.
 - `slots`, `slot_enabled` and `slot_mix` are padded or cut to 10 entries.
 - `compressor` is repaired field by field, and an insert without one gets it from the old `comp` amount.

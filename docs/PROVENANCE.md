@@ -20,6 +20,9 @@ These rules are ours and are explained in the wiki's [Sound Engine](wiki/Sound-E
   Guide to Digital Signal Processing", chapter 16), the 5 ms glide between the dry file and the filter,
   the Sampler envelope defaults, the LFO range (0.05 to 20 Hz, default 5 Hz) and depths (2 semitones,
   3 octaves) are our own choices. WAV files are read with the `hound` crate; no samples ship with BeatCraft.
+- the automation curve shapes (hold, and the textbook smoothstep 3t² − 2t³), the phaser (an all-pass chain), the flanger
+  (a modulated delay) and the noise gate (an envelope with hysteresis and hold) are standard textbook structures; their
+  numbers (frequencies, delays, rates, times) are our own choices, listed in the Sound Engine page.
 - the 3-band biquad EQ uses Robert Bristow-Johnson's public-domain Audio EQ Cookbook equations (Low Shelf, Peaking, High Shelf in Direct Form II Transposed).
 - automation clips (curves joined by straight lines, read once per 64-sample block, the later clip winning) and the
   compressor's sidechain keying are explained in the Sound Engine page; their numbers are ours.

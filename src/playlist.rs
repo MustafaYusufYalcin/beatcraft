@@ -491,12 +491,7 @@ impl App {
                     clip_p.text(title.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, c.target.label(&self.project), FontId::proportional(10.0), col::DARKER);
                     let body = Rect::from_min_max(pos2(r.left() + 1.0, title.bottom() + 2.0), pos2(r.right() - 1.0, r.bottom() - 3.0));
                     let y_of = |v: f32| body.bottom() - v * body.height();
-                    let mut line: Vec<egui::Pos2> = Vec::with_capacity(c.points.len() + 2);
-                    if let (Some(first), Some(last)) = (c.points.first(), c.points.last()) {
-                        line.push(pos2(r.left(), y_of(first.value)));
-                        line.extend(c.points.iter().map(|pt| pos2(r.left() + pt.tick as f32 * tick_px, y_of(pt.value))));
-                        line.push(pos2(r.right(), y_of(last.value)));
-                    }
+                    let line = curve_line(&c.points, r.left(), r.right(), |t| r.left() + t as f32 * tick_px, y_of);
                     clip_p.add(egui::Shape::line(line, Stroke::new(1.5_f32, if c.muted { col::DIM } else { Color32::WHITE })));
                 }
 
@@ -861,7 +856,7 @@ impl App {
                         name,
                         target,
                         color,
-                        points: vec![AutoPoint { tick: 0, value: def_val }, AutoPoint { tick: song_end, value: def_val }],
+                        points: vec![AutoPoint::new(0, def_val), AutoPoint::new(song_end, def_val)],
                         muted: false,
                     });
                     self.selected_auto = self.project.automations.len() - 1;
@@ -955,16 +950,11 @@ impl App {
         let y_to_val = |y: f32| ((canvas.bottom() - 6.0 - y) / (canvas.height() - 12.0)).clamp(0.0, 1.0);
 
         // Draw envelope polyline
-        let pts_screen: Vec<egui::Pos2> = self.project.automations[li].points.iter().map(|pt| pos2(tick_to_x(pt.tick), val_to_y(pt.value))).collect();
-        if !pts_screen.is_empty() {
-            let mut full = Vec::with_capacity(pts_screen.len() + 2);
-            full.push(pos2(canvas.left(), pts_screen[0].y));
-            full.extend_from_slice(&pts_screen);
-            full.push(pos2(canvas.right(), pts_screen[pts_screen.len() - 1].y));
-            cp.add(egui::Shape::line(full, Stroke::new(2.0_f32, lane_col)));
-            for &pt in &pts_screen {
-                cp.circle_filled(pt, 4.5, lane_col);
-                cp.circle_stroke(pt, 4.5, Stroke::new(1.0_f32, Color32::WHITE));
+        let lane_points = &self.project.automations[li].points;
+        if !lane_points.is_empty() {
+            cp.add(egui::Shape::line(curve_line(lane_points, canvas.left(), canvas.right(), tick_to_x, val_to_y), Stroke::new(2.0_f32, lane_col)));
+            for pt in lane_points {
+                point_marker(&cp, pos2(tick_to_x(pt.tick), val_to_y(pt.value)), pt.shape, lane_col, Color32::WHITE);
             }
         }
         if self.song_mode {
@@ -974,6 +964,7 @@ impl App {
 
         // Interaction: click adds point, drag moves nearest point, right-click removes point
         let snap = if ui.input(|i| i.modifiers.alt) { Snap::Off } else { self.playlist_snap };
+        let shift = ui.input(|i| i.modifiers.shift);
         if let Some(pos) = resp.interact_pointer_pos() {
             let hit_pt = |pts: &[AutoPoint]| -> Option<usize> {
                 pts.iter()
@@ -993,6 +984,15 @@ impl App {
                         self.mark();
                     }
                 }
+            } else if shift {
+                if resp.clicked() {
+                    if let Some(pi) = hit_pt(&self.project.automations[li].points) {
+                        let pt = &mut self.project.automations[li].points[pi];
+                        pt.shape = pt.shape.next();
+                        self.hint = format!("{}: {}", self.project.automations[li].name, self.project.automations[li].points[pi].shape.label());
+                        self.mark();
+                    }
+                }
             } else if resp.drag_started_by(PointerButton::Primary) {
                 let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
                 let found =
@@ -1002,7 +1002,7 @@ impl App {
                 } else {
                     let tick = snap.round(x_to_tick(origin.x) as f32).min(MAX_TICKS);
                     let value = y_to_val(origin.y);
-                    self.project.automations[li].points.push(AutoPoint { tick, value });
+                    self.project.automations[li].points.push(AutoPoint::new(tick, value));
                     self.project.automations[li].points.sort_by_key(|a| a.tick);
                     let pi = self.project.automations[li].points.iter().position(|a| a.tick == tick && (a.value - value).abs() < 1e-5).unwrap_or(0);
                     self.auto_drag = Some((li, pi));
@@ -1012,7 +1012,7 @@ impl App {
                 if hit_pt(&self.project.automations[li].points).is_none() {
                     let tick = snap.round(x_to_tick(pos.x) as f32).min(MAX_TICKS);
                     let value = y_to_val(pos.y);
-                    self.project.automations[li].points.push(AutoPoint { tick, value });
+                    self.project.automations[li].points.push(AutoPoint::new(tick, value));
                     self.project.automations[li].points.sort_by_key(|a| a.tick);
                     self.mark();
                 }
@@ -1021,7 +1021,8 @@ impl App {
                     if dli == li && dpi < self.project.automations[li].points.len() {
                         let tick = snap.round(x_to_tick(pos.x) as f32).min(MAX_TICKS);
                         let value = y_to_val(pos.y);
-                        self.project.automations[li].points[dpi] = AutoPoint { tick, value };
+                        let shape = self.project.automations[li].points[dpi].shape;
+                        self.project.automations[li].points[dpi] = AutoPoint { tick, value, shape };
                         // keep points ordered while preserving drag index
                         let mut cur = dpi;
                         while cur > 0 && self.project.automations[li].points[cur].tick < self.project.automations[li].points[cur - 1].tick {
@@ -1043,6 +1044,56 @@ impl App {
         }
         if resp.drag_stopped() {
             self.auto_drag = None;
+        }
+    }
+}
+
+/// Sub-steps a smooth segment is drawn with.
+const SMOOTH_STEPS: u32 = 12;
+
+/// The screen polyline of a curve from `left` to `right`: flat before the first and after the last
+/// point, a hold drawn as a step (horizontal, then vertical), a smooth segment sampled in
+/// [`SMOOTH_STEPS`] sub-steps and a line straight.
+fn curve_line(points: &[AutoPoint], left: f32, right: f32, x_of: impl Fn(u32) -> f32, y_of: impl Fn(f32) -> f32) -> Vec<egui::Pos2> {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else { return Vec::new() };
+    let mut line = Vec::with_capacity(points.len() + 2);
+    line.push(pos2(left, y_of(first.value)));
+    for (i, a) in points.iter().enumerate() {
+        line.push(pos2(x_of(a.tick), y_of(a.value)));
+        let Some(b) = points.get(i + 1) else { break };
+        match a.shape {
+            CurveShape::Linear => {}
+            CurveShape::Hold => line.push(pos2(x_of(b.tick), y_of(a.value))),
+            CurveShape::Smooth => {
+                for k in 1..SMOOTH_STEPS {
+                    let frac = k as f32 / SMOOTH_STEPS as f32;
+                    let x = x_of(a.tick) + (x_of(b.tick) - x_of(a.tick)) * frac;
+                    line.push(pos2(x, y_of(a.value + (b.value - a.value) * a.shape.ease(frac))));
+                }
+            }
+        }
+    }
+    line.push(pos2(right, y_of(last.value)));
+    line
+}
+
+/// A curve point's marker: a square for a hold, a larger ringed circle for a smooth segment and the
+/// plain circle for a line.
+fn point_marker(p: &egui::Painter, at: egui::Pos2, shape: CurveShape, fill: Color32, outline: Color32) {
+    let stroke = Stroke::new(1.0_f32, outline);
+    match shape {
+        CurveShape::Linear => {
+            p.circle_filled(at, 4.5, fill);
+            p.circle_stroke(at, 4.5, stroke);
+        }
+        CurveShape::Hold => {
+            let r = Rect::from_center_size(at, vec2(8.0, 8.0));
+            p.rect_filled(r, 0.0, fill);
+            p.rect_stroke(r, 0.0, stroke, StrokeKind::Inside);
+        }
+        CurveShape::Smooth => {
+            p.circle_filled(at, 5.5, fill);
+            p.circle_stroke(at, 5.5, stroke);
         }
     }
 }
@@ -1174,16 +1225,9 @@ impl App {
             p.line_segment([pos2(inner.left(), y_of(own)), pos2(inner.right(), y_of(own))], Stroke::new(1.0_f32, widgets::shade(col::ACCENT, 0.5)));
             let ac = if muted { col::DIM } else { AUTO_COLOR };
             let pts: Vec<egui::Pos2> = self.project.auto_clips[ci].points.iter().map(|pt| pos2(x_of(pt.tick), y_of(pt.value))).collect();
-            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
-                let mut line = Vec::with_capacity(pts.len() + 2);
-                line.push(pos2(inner.left(), first.y));
-                line.extend_from_slice(&pts);
-                line.push(pos2(inner.right(), last.y));
-                p.add(egui::Shape::line(line, Stroke::new(2.0_f32, ac)));
-            }
-            for (k, pt) in pts.iter().enumerate() {
-                p.circle_filled(*pt, 4.5, ac);
-                p.circle_stroke(*pt, 4.5, Stroke::new(1.0_f32, if self.auto_point_drag == Some(k) { col::ACCENT } else { Color32::WHITE }));
+            p.add(egui::Shape::line(curve_line(&self.project.auto_clips[ci].points, inner.left(), inner.right(), x_of, y_of), Stroke::new(2.0_f32, ac)));
+            for (k, (pt, src)) in pts.iter().zip(&self.project.auto_clips[ci].points).enumerate() {
+                point_marker(&p, *pt, src.shape, ac, if self.auto_point_drag == Some(k) { col::ACCENT } else { Color32::WHITE });
             }
             // the playhead, when it is inside the clip
             if self.song_mode && self.pos_ticks >= f64::from(start) && self.pos_ticks < f64::from(start + len) {
@@ -1195,12 +1239,23 @@ impl App {
             let snap = |t: u32| if snap_off { t } else { ((t + STEP_TICKS / 2) / STEP_TICKS * STEP_TICKS).min(len) };
             let near = |pos: egui::Pos2| pts.iter().enumerate().map(|(k, q)| (k, q.distance(pos))).filter(|(_, d)| *d <= 8.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k);
             if let Some(hp) = resp.hover_pos() {
-                let shown = near(hp).map_or(val_of(hp.y), |k| self.project.auto_clips[ci].points[k].value);
-                p.text(rect.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, target.describe(shown), FontId::proportional(10.5), col::TEXT);
+                let hovered = near(hp).map(|k| self.project.auto_clips[ci].points[k]);
+                let mut text = target.describe(hovered.map_or(val_of(hp.y), |pt| pt.value));
+                if let Some(pt) = hovered.filter(|pt| !pt.shape.is_linear()) {
+                    text = format!("{text} · {}", pt.shape.label());
+                }
+                p.text(rect.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, text, FontId::proportional(10.5), col::TEXT);
             }
+            let shift = ui.input(|i| i.modifiers.shift);
             if let Some(pos) = resp.interact_pointer_pos() {
                 let points = &mut self.project.auto_clips[ci].points;
-                if resp.secondary_clicked() {
+                if shift {
+                    if let Some(k) = near(pos).filter(|_| resp.clicked()) {
+                        points[k].shape = points[k].shape.next();
+                        self.hint = format!("{tlabel}: {}", points[k].shape.label());
+                        self.dirty = true;
+                    }
+                } else if resp.secondary_clicked() {
                     if let Some(k) = near(pos) {
                         if points.len() > 1 {
                             points.remove(k);
@@ -1213,7 +1268,7 @@ impl App {
                     match near(origin) {
                         Some(k) => self.auto_point_drag = Some(k),
                         None if points.len() < MAX_AUTO_POINTS => {
-                            let pt = AutoPoint { tick: snap(tick_of(origin.x)), value: val_of(origin.y) };
+                            let pt = AutoPoint::new(snap(tick_of(origin.x)), val_of(origin.y));
                             let k = points.partition_point(|q| q.tick <= pt.tick);
                             points.insert(k, pt);
                             self.auto_point_drag = Some(k);
@@ -1226,7 +1281,7 @@ impl App {
                         // a point moves between its neighbours, so the curve keeps its order
                         let lo = if k > 0 { points[k - 1].tick } else { 0 };
                         let hi = points.get(k + 1).map_or(len, |q| q.tick);
-                        let pt = AutoPoint { tick: snap(tick_of(pos.x)).clamp(lo, hi), value: val_of(pos.y) };
+                        let pt = AutoPoint { tick: snap(tick_of(pos.x)).clamp(lo, hi), value: val_of(pos.y), shape: points[k].shape };
                         if points[k] != pt {
                             points[k] = pt;
                             self.hint = format!("{tlabel}: {}", target.describe(pt.value));
@@ -1238,7 +1293,7 @@ impl App {
             if resp.drag_stopped() {
                 self.auto_point_drag = None;
             }
-            ui.label(RichText::new("Click: add point · Drag: move · Right-click: delete · Alt: no snap").size(10.0).color(col::DIM));
+            ui.label(RichText::new("Click: add point · Drag: move · Right-click: delete · Shift+click: line / hold / smooth · Alt: no snap").size(10.0).color(col::DIM));
         });
         if remove {
             self.project.auto_clips.remove(ci);

@@ -102,6 +102,20 @@ impl App {
                     self.mark();
                     ui.close();
                 }
+                if ui.button("Glue (join touching notes)").clicked() {
+                    let notes = &mut self.project.patterns[pi].data[ci].notes;
+                    self.note_sel = edit::glue_notes(notes, &self.note_sel);
+                    self.hint = "Glued touching notes".into();
+                    self.mark();
+                    ui.close();
+                }
+                if ui.button("Flam (grace notes)").clicked() {
+                    let notes = &mut self.project.patterns[pi].data[ci].notes;
+                    self.note_sel = edit::flam_notes(notes, &self.note_sel, STEP_TICKS / 4);
+                    self.hint = "Added grace notes".into();
+                    self.mark();
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("Flip horizontal (reverse)").clicked() {
                     edit::flip_horizontal(&mut self.project.patterns[pi].data[ci].notes, &self.note_sel);
@@ -122,6 +136,32 @@ impl App {
                     self.mark();
                     ui.close();
                 }
+                for (label, factor) in [("Velocity +10%", 1.1), ("Velocity \u{2212}10%", 1.0 / 1.1)] {
+                    if ui.button(label).clicked() {
+                        edit::scale_velocity(&mut self.project.patterns[pi].data[ci].notes, &self.note_sel, factor);
+                        self.hint = format!("{label} on the notes");
+                        self.mark();
+                        ui.close();
+                    }
+                }
+                ui.menu_button("Select", |ui| {
+                    let notes = &self.project.patterns[pi].data[ci].notes;
+                    if ui.button("Invert selection").clicked() {
+                        self.note_sel = edit::invert_selection(notes.len(), &self.note_sel);
+                        self.hint = "Inverted the selection".into();
+                        ui.close();
+                    }
+                    if ui.button("Select muted").clicked() {
+                        self.note_sel = edit::select_muted(notes);
+                        self.hint = "Selected muted notes".into();
+                        ui.close();
+                    }
+                    if ui.button("Select same key").clicked() {
+                        self.note_sel = edit::select_same_keys(notes, &self.note_sel);
+                        self.hint = "Selected notes on the same keys".into();
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 if ui.button("Unmute all notes").clicked() {
                     for n in &mut self.project.patterns[pi].data[ci].notes {

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Automation curve shapes: shift-click a point in an automation clip's curve editor or an automation lane to
+  cycle the segment that starts there between Line, Hold (the value jumps at the next point) and Smooth (an
+  ease-in, ease-out curve). Hold points are drawn as squares and smooth ones as larger circles, and the curves
+  are drawn with their real shape. `automation.set_points` takes an optional `shape` (`linear`, `hold` or
+  `smooth`) on each `{tick, value}` point and reports it. Older projects load as lines.
+- Three new insert effects: a phaser (four all-pass stages swept by a slow LFO), a flanger (a short swept delay
+  with feedback) and a noise gate (a threshold in dB with 6 dB of hysteresis and a short hold), with PHS, FLG and
+  GATE knobs on the mixer strip. Each sounds only while it is loaded in a slot. `mixer.load_fx` takes `phaser`,
+  `flanger` and `gate`; `mixer.set` takes `phaser`, `flanger` (0 to 1) and `gate_threshold` (-80 to 0 dB).
+- Polarity invert: the new Ø button next to the stereo separation knob flips the polarity of a mixer track's
+  output, with or without effects loaded; `mixer.set` takes `invert`.
+- Piano roll tools: Glue joins touching notes on a key into one, Flam adds a quiet grace note before each note,
+  Velocity +10% and -10% scale the velocity, and a Select submenu can invert the selection, select muted notes or
+  select every note on the same key as the selected ones.
 - Follow playhead: the FOLLOW button (Ctrl/Cmd+Shift+F) pages the playlist and piano roll to keep the playhead in view while playing; a hand scroll pauses it until the next play.
 - Compressor sidechain: an SC picker next to the compressor knobs lets another insert's output drive the
   compressor (a kick ducking a pad or bass). Sources that would make a routing loop are not offered, and

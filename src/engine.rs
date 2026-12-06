@@ -537,7 +537,7 @@ impl Engine {
                     delay: auto_val(AutomationTarget::MixerDelay(idx)).unwrap_or(base.delay),
                     reverb: auto_val(AutomationTarget::MixerReverb(idx)).unwrap_or(base.reverb),
                 };
-                let wants_fx = has_active_fx(ins);
+                let wants_fx = has_active_fx(ins) || ins.invert;
                 if !active[idx] && !(wants_fx && self.fx[idx].is_some()) {
                     if sc_source[idx] {
                         self.sc_key[idx][..n].fill(0.0);
@@ -1515,7 +1515,7 @@ mod tests {
             name: "Mute via auto".into(),
             target: AutomationTarget::MasterVolume,
             color: [255, 160, 60],
-            points: vec![AutoPoint { tick: 0, value: 0.0 }, AutoPoint { tick: BAR_TICKS, value: 0.0 }],
+            points: vec![AutoPoint::new(0, 0.0), AutoPoint::new(BAR_TICKS, 0.0)],
             muted: false,
         });
         assert!(is_silent(&render_song(&p)));
@@ -1533,7 +1533,7 @@ mod tests {
             name: "Insert 1 off".into(),
             target: AutomationTarget::MixerVolume(1),
             color: [255, 160, 60],
-            points: vec![AutoPoint { tick: 0, value: 0.0 }, AutoPoint { tick: BAR_TICKS, value: 0.0 }],
+            points: vec![AutoPoint::new(0, 0.0), AutoPoint::new(BAR_TICKS, 0.0)],
             muted: false,
         });
         assert!(is_silent(&render_song(&p)), "insert 1 fades to silence");
@@ -1606,7 +1606,7 @@ mod tests {
     fn automation_clip_ramp_moves_master_volume() {
         let mut p = busy_hat_project();
         let mut clip = AutomationClip::flat(1, 0, BAR_TICKS, AutomationTarget::MasterVolume, 0.0);
-        clip.points = vec![AutoPoint { tick: 0, value: 0.0 }, AutoPoint { tick: BAR_TICKS, value: 1.0 }];
+        clip.points = vec![AutoPoint::new(0, 0.0), AutoPoint::new(BAR_TICKS, 1.0)];
         p.auto_clips.push(clip);
         let song = render_song(&p);
         let q = BAR_FRAMES / 4;
@@ -1638,13 +1638,7 @@ mod tests {
     #[test]
     fn automation_clip_wins_over_a_lane() {
         let mut p = busy_hat_project();
-        p.automations.push(AutomationLane {
-            name: "lane".into(),
-            target: AutomationTarget::MasterVolume,
-            color: [1, 2, 3],
-            points: vec![AutoPoint { tick: 0, value: 0.0 }],
-            muted: false,
-        });
+        p.automations.push(AutomationLane { name: "lane".into(), target: AutomationTarget::MasterVolume, color: [1, 2, 3], points: vec![AutoPoint::new(0, 0.0)], muted: false });
         assert!(is_silent(&render_song(&p)));
         p.auto_clips.push(AutomationClip::flat(0, 0, BAR_TICKS, AutomationTarget::MasterVolume, FADER_UNITY));
         assert!(!is_silent(&render_song(&p)));

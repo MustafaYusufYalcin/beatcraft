@@ -1816,13 +1816,14 @@ impl App {
                 ("⌘A · Esc · Del", "Select all · select none · delete the selection"),
                 ("← → / ↑ ↓", "Move the selection on the grid / transpose notes or move clips a track (⇧ = octave)"),
                 ("Alt (hold)", "Bypass snap grid while placing, moving, resizing or slicing"),
+                ("Shift+click a curve point", "Automation: cycle the segment after it between line, hold and smooth"),
                 (
                     "Channel rack",
                     "Drag steps to paint · Shift+drag selects steps · right-drag clears · right-click LED to solo · drag a name to reorder · Graph for per-step velocity, pitch, pan and shift",
                 ),
-                ("Piano roll", "Draw / Paint / Slice / Mute / Select · chord stamp · scale highlight & lock · right-drag velocity ramp"),
+                ("Piano roll", "Draw / Paint / Slice / Mute / Select · chord stamp · scale highlight & lock · right-drag velocity ramp · Tools menu: glue, flam, velocity ±10%, select tools"),
                 ("Playlist", "Draw / Slice / Mute / Select · right-drag ruler for loop region · double-click track to rename · ▾ make unique"),
-                ("Mixer", "10 slot-ordered FX slots with per-slot bypass LED & mix knob · 3-band EQ, clipper, chorus, comp, stereo sep"),
+                ("Mixer", "10 slot-ordered FX slots with per-slot bypass LED & mix knob · 3-band EQ, clipper, chorus, phaser, flanger, gate, comp, stereo sep, polarity invert"),
                 ("Knobs", "Drag up/down · Shift = fine · double click = reset"),
             ]);
             for (k, v) in rows {

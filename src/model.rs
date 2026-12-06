@@ -634,6 +634,18 @@ fn default_chorus() -> f32 {
     0.35
 }
 
+fn default_phaser() -> f32 {
+    0.5
+}
+
+fn default_flanger() -> f32 {
+    0.5
+}
+
+fn default_gate_threshold_db() -> f32 {
+    -40.0
+}
+
 fn default_filter_reso() -> f32 {
     0.12
 }
@@ -812,9 +824,61 @@ pub fn tempo_to_unit(bpm: f32) -> f32 {
 /// The most points one automation curve keeps.
 pub const MAX_AUTO_POINTS: usize = 4096;
 
-/// The value of a curve at `tick`: linear between points, held flat before the first and after the
-/// last. `None` when there are no points.
-fn curve_value(points: &[AutoPoint], tick: f64) -> Option<f32> {
+/// How an automation segment travels from its starting point to the next one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CurveShape {
+    /// A straight line.
+    #[default]
+    Linear,
+    /// The starting value holds for the whole segment and jumps at the next point.
+    Hold,
+    /// An ease-in, ease-out line: the smoothstep 3t² − 2t³.
+    Smooth,
+}
+
+impl CurveShape {
+    pub const ALL: [CurveShape; 3] = [CurveShape::Linear, CurveShape::Hold, CurveShape::Smooth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CurveShape::Linear => "Line",
+            CurveShape::Hold => "Hold",
+            CurveShape::Smooth => "Smooth",
+        }
+    }
+
+    #[allow(dead_code)] // only the command layer names shapes by id
+    pub fn id(self) -> &'static str {
+        match self {
+            CurveShape::Linear => "linear",
+            CurveShape::Hold => "hold",
+            CurveShape::Smooth => "smooth",
+        }
+    }
+
+    /// The next shape when cycling Line, Hold, Smooth.
+    pub fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()]
+    }
+
+    pub fn is_linear(&self) -> bool {
+        *self == CurveShape::Linear
+    }
+
+    /// Maps the position `frac` (0..1) along a segment to how far the value has travelled (0..1).
+    pub fn ease(self, frac: f32) -> f32 {
+        match self {
+            CurveShape::Linear => frac,
+            CurveShape::Hold => 0.0,
+            CurveShape::Smooth => frac * frac * (3.0 - 2.0 * frac),
+        }
+    }
+}
+
+/// The value of a curve at `tick`: each segment follows the shape of the point it starts at, held
+/// flat before the first and after the last point. `None` when there are no points.
+pub fn curve_value(points: &[AutoPoint], tick: f64) -> Option<f32> {
     let first = points.first()?;
     if tick <= first.tick as f64 {
         return Some(first.value);
@@ -828,7 +892,10 @@ fn curve_value(points: &[AutoPoint], tick: f64) -> Option<f32> {
         if tick >= a.tick as f64 && tick <= b.tick as f64 {
             let span = (b.tick as f64 - a.tick as f64).max(1.0);
             let frac = ((tick - a.tick as f64) / span) as f32;
-            return Some((a.value + (b.value - a.value) * frac).clamp(0.0, 1.0));
+            if a.shape == CurveShape::Hold && tick >= b.tick as f64 {
+                return Some(b.value.clamp(0.0, 1.0));
+            }
+            return Some((a.value + (b.value - a.value) * a.shape.ease(frac)).clamp(0.0, 1.0));
         }
     }
     Some(last.value)
@@ -851,7 +918,7 @@ pub struct AutomationClip {
 impl AutomationClip {
     /// A clip whose curve holds `value` flat from its start to its end.
     pub fn flat(track: usize, start: u32, len: u32, target: AutomationTarget, value: f32) -> Self {
-        Self { track, start, len, target, points: vec![AutoPoint { tick: 0, value }, AutoPoint { tick: len, value }], muted: false }
+        Self { track, start, len, target, points: vec![AutoPoint::new(0, value), AutoPoint::new(len, value)], muted: false }
     }
 
     /// The curve's value at song position `tick`, or `None` when the clip doesn't cover it.
@@ -878,6 +945,15 @@ impl AutomationClip {
 pub struct AutoPoint {
     pub tick: u32,
     pub value: f32,
+    /// The shape of the segment that starts at this point and runs to the next one.
+    #[serde(default, skip_serializing_if = "CurveShape::is_linear")]
+    pub shape: CurveShape,
+}
+
+impl AutoPoint {
+    pub fn new(tick: u32, value: f32) -> Self {
+        Self { tick, value, shape: CurveShape::Linear }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -926,6 +1002,15 @@ pub struct Insert {
     pub drive: f32, // 0..1
     #[serde(default = "default_chorus")]
     pub chorus: f32, // 0..1
+    #[serde(default = "default_phaser")]
+    pub phaser: f32, // 0..1
+    #[serde(default = "default_flanger")]
+    pub flanger: f32, // 0..1
+    #[serde(default = "default_gate_threshold_db")]
+    pub gate_threshold_db: f32, // -80..0 dB
+    /// Flips the polarity of the insert's output.
+    #[serde(default)]
+    pub invert: bool,
     /// Compressor settings. `None` only while an old project is being read; `sanitize` fills it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compressor: Option<Compressor>,
@@ -1008,10 +1093,25 @@ pub enum FxKind {
     Reverb,
     Compressor,
     Limiter,
+    Phaser,
+    Flanger,
+    Gate,
 }
 
 impl FxKind {
-    pub const ALL: [FxKind; 8] = [FxKind::Eq, FxKind::Filter, FxKind::Drive, FxKind::Chorus, FxKind::Delay, FxKind::Reverb, FxKind::Compressor, FxKind::Limiter];
+    pub const ALL: [FxKind; 11] = [
+        FxKind::Eq,
+        FxKind::Filter,
+        FxKind::Drive,
+        FxKind::Chorus,
+        FxKind::Delay,
+        FxKind::Reverb,
+        FxKind::Compressor,
+        FxKind::Limiter,
+        FxKind::Phaser,
+        FxKind::Flanger,
+        FxKind::Gate,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1023,6 +1123,9 @@ impl FxKind {
             FxKind::Reverb => "Room reverb",
             FxKind::Compressor => "Compressor",
             FxKind::Limiter => "Soft limiter",
+            FxKind::Phaser => "Phaser",
+            FxKind::Flanger => "Flanger",
+            FxKind::Gate => "Noise gate",
         }
     }
 }
@@ -1058,6 +1161,10 @@ impl Insert {
             eq_high: 0.0,
             drive: default_drive(),
             chorus: default_chorus(),
+            phaser: default_phaser(),
+            flanger: default_flanger(),
+            gate_threshold_db: default_gate_threshold_db(),
+            invert: false,
             compressor: Some(Compressor::default()),
             legacy_comp: None,
             filter_mode: FilterMode::LowPass,
@@ -1185,6 +1292,9 @@ impl Project {
             ins.reverb = unit(ins.reverb, d.reverb);
             ins.drive = unit(ins.drive, d.drive);
             ins.chorus = unit(ins.chorus, d.chorus);
+            ins.phaser = unit(ins.phaser, d.phaser);
+            ins.flanger = unit(ins.flanger, d.flanger);
+            ins.gate_threshold_db = if ins.gate_threshold_db.is_finite() { ins.gate_threshold_db.clamp(-80.0, 0.0) } else { d.gate_threshold_db };
             // Older projects hold one amount instead of the settings; derive the settings from it once.
             let legacy_amount = ins.legacy_comp.take().unwrap_or(0.4);
             ins.compressor = Some(match ins.compressor {
@@ -1595,11 +1705,11 @@ impl Project {
             target: AutomationTarget::MixerReverb(p.channels[pad].insert),
             color: [170, 120, 230],
             points: vec![
-                AutoPoint { tick: 0, value: 0.25 },
-                AutoPoint { tick: 4 * BAR_TICKS, value: 0.55 },
-                AutoPoint { tick: 10 * BAR_TICKS, value: 0.65 },
-                AutoPoint { tick: 12 * BAR_TICKS, value: 0.35 },
-                AutoPoint { tick: 16 * BAR_TICKS, value: 0.5 },
+                AutoPoint::new(0, 0.25),
+                AutoPoint::new(4 * BAR_TICKS, 0.55),
+                AutoPoint::new(10 * BAR_TICKS, 0.65),
+                AutoPoint::new(12 * BAR_TICKS, 0.35),
+                AutoPoint::new(16 * BAR_TICKS, 0.5),
             ],
             muted: false,
         });
@@ -2310,7 +2420,7 @@ pub(crate) mod tests {
             name: "Fade".into(),
             target: AutomationTarget::MasterVolume,
             color: [200, 150, 80],
-            points: vec![AutoPoint { tick: BAR_TICKS, value: 1.0 }, AutoPoint { tick: 0, value: 0.0 }],
+            points: vec![AutoPoint::new(BAR_TICKS, 1.0), AutoPoint::new(0, 0.0)],
             muted: false,
         });
         p.sanitize();
@@ -2452,7 +2562,7 @@ pub(crate) mod tests {
     fn automation_clips_round_trip_through_save_and_load() {
         let mut p = Project::demo();
         let mut c = AutomationClip::flat(3, BAR_TICKS, 2 * BAR_TICKS, AutomationTarget::ChannelPan(1), 0.5);
-        c.points = vec![AutoPoint { tick: 0, value: 0.1 }, AutoPoint { tick: 96, value: 0.9 }, AutoPoint { tick: 2 * BAR_TICKS, value: 0.4 }];
+        c.points = vec![AutoPoint::new(0, 0.1), AutoPoint::new(96, 0.9), AutoPoint::new(2 * BAR_TICKS, 0.4)];
         c.muted = true;
         p.auto_clips.push(c);
         p.auto_clips.push(AutomationClip::flat(4, 0, BAR_TICKS, AutomationTarget::Tempo, tempo_to_unit(120.0)));
@@ -2489,13 +2599,13 @@ pub(crate) mod tests {
         assert_eq!(p.auto_clips.len(), 1, "unknown channel and track are dropped");
         let c = &p.auto_clips[0];
         assert_eq!(c.len, 1);
-        assert_eq!(c.points, vec![AutoPoint { tick: 0, value: 0.0 }, AutoPoint { tick: 1, value: 1.0 }]);
+        assert_eq!(c.points, vec![AutoPoint::new(0, 0.0), AutoPoint::new(1, 1.0)]);
     }
 
     #[test]
     fn automation_clip_value_is_linear_and_only_inside_the_clip() {
         let mut c = AutomationClip::flat(0, 384, 384, AutomationTarget::MasterVolume, 0.0);
-        c.points = vec![AutoPoint { tick: 0, value: 0.0 }, AutoPoint { tick: 384, value: 1.0 }];
+        c.points = vec![AutoPoint::new(0, 0.0), AutoPoint::new(384, 1.0)];
         assert_eq!(c.value_at(383.0), None);
         assert_eq!(c.value_at(384.0), Some(0.0));
         assert!(near(c.value_at(576.0).unwrap(), 0.5, 1e-6));
@@ -2519,5 +2629,64 @@ pub(crate) mod tests {
         assert_eq!(p.auto_clips[0].target, AutomationTarget::ChannelPan(3));
         p.move_channel(3, 0);
         assert_eq!(p.auto_clips[0].target, AutomationTarget::ChannelPan(0));
+    }
+
+    #[test]
+    fn curve_shapes_travel_between_points() {
+        let seg = |shape| [AutoPoint { tick: 0, value: 0.0, shape }, AutoPoint::new(100, 1.0)];
+        let at = |shape, t: f64| curve_value(&seg(shape), t).unwrap();
+        assert!((at(CurveShape::Linear, 25.0) - 0.25).abs() < 1e-6);
+        for t in [0.0, 50.0, 99.0] {
+            assert_eq!(at(CurveShape::Hold, t), 0.0, "hold at {t}");
+        }
+        assert_eq!(at(CurveShape::Hold, 100.0), 1.0);
+        assert!((at(CurveShape::Smooth, 50.0) - 0.5).abs() < 1e-6);
+        assert!((at(CurveShape::Smooth, 25.0) - 0.15625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_hold_jumps_at_the_next_point_inside_a_longer_curve() {
+        let pts = [AutoPoint { tick: 0, value: 0.2, shape: CurveShape::Hold }, AutoPoint::new(100, 0.8), AutoPoint::new(200, 0.4)];
+        assert_eq!(curve_value(&pts, 99.0), Some(0.2));
+        assert_eq!(curve_value(&pts, 100.0), Some(0.8));
+        assert!((curve_value(&pts, 150.0).unwrap() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn point_shapes_save_only_when_not_linear_and_old_files_load_as_linear() {
+        let old: AutoPoint = serde_json::from_str(r#"{"tick":5,"value":0.5}"#).unwrap();
+        assert_eq!(old.shape, CurveShape::Linear);
+        assert!(!serde_json::to_string(&AutoPoint::new(5, 0.5)).unwrap().contains("shape"));
+        let hold = serde_json::to_string(&AutoPoint { tick: 5, value: 0.5, shape: CurveShape::Hold }).unwrap();
+        assert!(hold.contains(r#""shape":"Hold""#), "{hold}");
+        assert_eq!(serde_json::from_str::<AutoPoint>(&hold).unwrap().shape, CurveShape::Hold);
+    }
+
+    #[test]
+    fn shapes_cycle_line_hold_smooth() {
+        assert_eq!(CurveShape::Linear.next(), CurveShape::Hold);
+        assert_eq!(CurveShape::Hold.next(), CurveShape::Smooth);
+        assert_eq!(CurveShape::Smooth.next(), CurveShape::Linear);
+    }
+
+    #[test]
+    fn new_insert_effect_values_have_defaults_and_old_projects_load() {
+        let mut v = serde_json::to_value(Insert::new(1)).unwrap();
+        for k in ["phaser", "flanger", "gate_threshold_db", "invert"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let ins: Insert = serde_json::from_value(v).unwrap();
+        assert_eq!((ins.phaser, ins.flanger, ins.gate_threshold_db, ins.invert), (0.5, 0.5, -40.0, false));
+    }
+
+    #[test]
+    fn sanitize_clamps_the_new_insert_effect_values() {
+        let mut p = Project::empty();
+        p.mixer[1].phaser = 7.0;
+        p.mixer[1].flanger = f32::NAN;
+        p.mixer[1].gate_threshold_db = -500.0;
+        p.mixer[2].gate_threshold_db = f32::INFINITY;
+        p.sanitize();
+        assert_eq!((p.mixer[1].phaser, p.mixer[1].flanger, p.mixer[1].gate_threshold_db, p.mixer[2].gate_threshold_db), (1.0, 0.5, -80.0, -40.0));
     }
 }

@@ -884,21 +884,22 @@ beatcraft-cli run beat.json automation.add '{"track": 1, "bar": 0, "bars": 1, "t
 
 ### automation.set_points
 
-Replaces the curve of an automation clip. Between points the value moves in a straight line; before
-the first point and after the last it holds.
+Replaces the curve of an automation clip. Each point has a shape for the segment that starts there:
+a straight line (the default), a hold (the value stays and jumps at the next point) or a smooth ease
+(smoothstep). Before the first point and after the last the value holds.
 
 | Parameter | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `clip` | number | yes | | Position in the automation clips list |
-| `points` | list | yes | | 1 to 4096 points, each `{"tick", "value"}` or `[tick, value]`, in any order (they are sorted) |
+| `points` | list | yes | | 1 to 4096 points, each `{"tick", "value", "shape"}` or `[tick, value]`, in any order (they are sorted). `shape` is optional: `"linear"`, `"hold"` or `"smooth"`; the `[tick, value]` form is linear |
 
 `tick` is a whole number of ticks from the clip's start, 0 to the clip's length (96 per beat, 384
 per bar). `value` is 0 to 1. Any point out of range refuses the whole list, for example
 ``point 0: `tick` must be a whole number from 0 to the clip's length (384)``; a refused curve
-changes nothing.
+changes nothing. An unknown shape is refused too, naming the point: ``point 1: `shape` must be linear, hold or smooth``.
 
 Result: the clip, as listed in `project.info` under `automation_clips`: `{"clip", "track",
-"target", "bar", "bars", "len_ticks", "muted", "points"}`.
+"target", "bar", "bars", "len_ticks", "muted", "points"}`, every point as `{"tick", "value", "shape"}`.
 
 The example starts from the clip of the `automation.add` example: the master volume rises from
 silence to full over the bar.
@@ -916,10 +917,12 @@ beatcraft-cli run beat.json automation.set_points '{"clip": 0, "points": [{"tick
   "muted": false,
   "points": [
     {
+      "shape": "linear",
       "tick": 0,
       "value": 0.0
     },
     {
+      "shape": "linear",
       "tick": 384,
       "value": 1.0
     }
@@ -962,6 +965,10 @@ beatcraft-cli run beat.json automation.remove '{"clip": 0}'
 | `eq_low`, `eq_mid`, `eq_high` | number | no | unchanged | 3-band EQ gain in dB, clamped to -12 to 12. Needs the 3-band EQ loaded |
 | `drive` | number | no | unchanged | Soft clipper amount, clamped to 0 to 1. Needs the soft clipper loaded |
 | `chorus` | number | no | unchanged | Stereo chorus amount, clamped to 0 to 1. Needs the stereo chorus loaded |
+| `phaser` | number | no | unchanged | Phaser amount, **rejected** unless it is from 0 to 1. Needs the phaser loaded |
+| `flanger` | number | no | unchanged | Flanger amount, **rejected** unless it is from 0 to 1. Needs the flanger loaded |
+| `gate_threshold` | number | no | unchanged | Noise gate threshold in dB, **rejected** unless it is from -80 to 0. Needs the noise gate loaded |
+| `invert` | boolean | no | unchanged | Flips the polarity of the track's output; works without any effect loaded |
 | `stereo_sep` | number | no | unchanged | Stereo width, clamped to -1 to 1: -1 is mono, 0 is normal, 1 is wide |
 | `route_to` | number | no | unchanged | OUT bus: 0 (Master) or an insert from 1 to 125 (values above 125 become 125). Routing a track to itself is ignored; **rejected** when it would close a loop back to this track (through OUT or SEND links) |
 | `send_to` | number or null | no | unchanged | Aux SEND bus, an insert from 1 to 125, or `null` to clear it. Out-of-range values and a send to itself are ignored; **rejected** when it would close a loop |
@@ -976,9 +983,9 @@ beatcraft-cli run beat.json automation.remove '{"clip": 0}'
 | `mute` | boolean | no | unchanged | |
 | `solo` | boolean | no | unchanged | Solo on Master is stored but does nothing |
 
-Result: `{"insert", "name", "volume_db", "pan", "mute", "solo", "route_to", "send_to", "comp_sidechain"}`. `volume_db` is `null` when the
+Result: `{"insert", "name", "volume_db", "pan", "mute", "solo", "route_to", "send_to", "comp_sidechain", "phaser", "flanger", "gate_threshold", "invert"}`. `volume_db` is `null` when the
 fader is at 0. Numbers are stored as 32-bit floats and printed as their nearest 64-bit value, so
-`-0.3` can appear as `-0.30000001192092896`. The effect amounts are stored but not repeated in the result.
+`-0.3` can appear as `-0.30000001192092896`. The other effect amounts are stored but not repeated in the result.
 
 ```sh
 beatcraft-cli run beat.json mixer.set '{"insert": 1, "volume": 0.6, "pan": -0.3}'
@@ -986,10 +993,17 @@ beatcraft-cli run beat.json mixer.set '{"insert": 1, "volume": 0.6, "pan": -0.3}
 
 ```json
 {
+  "comp_sidechain": null,
+  "flanger": 0.5,
+  "gate_threshold": -40.0,
   "insert": 1,
+  "invert": false,
   "mute": false,
   "name": "Kick",
   "pan": -0.30000001192092896,
+  "phaser": 0.5,
+  "route_to": 0,
+  "send_to": null,
   "solo": false,
   "volume_db": -7.496324062347412
 }
@@ -1001,10 +1015,10 @@ beatcraft-cli run beat.json mixer.set '{"insert": 1, "volume": 0.6, "pan": -0.3}
 |---|---|---|---|---|
 | `insert` | number | yes | | 0 to 126 |
 | `slot` | number | yes | | 0 to 9 |
-| `fx` | string | no | empty slot | `eq`, `filter` (or `lowpass`), `drive` (or `clipper`), `chorus`, `delay`, `reverb`, `compressor`, `limiter`, or `none`; case is ignored. `none`, an empty string, or leaving `fx` out empties the slot |
+| `fx` | string | no | empty slot | `eq`, `filter` (or `lowpass`), `drive` (or `clipper`), `chorus`, `delay`, `reverb`, `compressor`, `limiter`, `phaser`, `flanger`, `gate`, or `none`; case is ignored. `none`, an empty string, or leaving `fx` out empties the slot |
 
 Result: `{"insert", "slot", "fx": label or null}`. The labels are "3-band EQ", "Low-pass filter",
-"Soft clipper", "Stereo chorus", "Echo delay", "Room reverb", "Compressor" and "Soft limiter".
+"Soft clipper", "Stereo chorus", "Echo delay", "Room reverb", "Compressor", "Soft limiter", "Phaser", "Flanger" and "Noise gate".
 Error: ``unknown effect `x` ``. Effects run in slot order on Master and on every insert track.
 
 ```sh

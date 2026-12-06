@@ -54,7 +54,7 @@ BeatCraft is **early alpha**. Today it can:
 - **Edit:** undo and redo for every change; select, cut, copy, paste, duplicate, move and transpose
   notes and clips, on a snap grid you choose.
 - **Mix:** Master, 125 inserts and a Current track, ten effect slots per track, faders, pan, mute
-  and solo, live meters; built-in low-pass filter, ping-pong delay, room reverb and soft limiter.
+  and solo, live meters; built-in low-pass filter, ping-pong delay, room reverb, soft limiter, phaser, flanger and noise gate.
 - **Make sound:** eleven built-in instruments (kick, snare, clap, hats, tom, sub bass, saw lead,
   pad, pluck, e-keys), all synthesised, plus a sampler that plays a WAV file you load; play the
   selected channel from the computer keyboard.

@@ -519,9 +519,25 @@ impl Voice {
     }
 }
 
+const PHASER_STAGES: usize = 4;
+const PHASER_COEF_INTERVAL: usize = 32;
+const PHASER_LFO_HZ: f32 = 0.4;
+const PHASER_MIN_HZ: f32 = 300.0;
+const PHASER_MAX_HZ: f32 = 2400.0;
+const FLANGER_LFO_HZ: f32 = 0.25;
+
+/// Zeroes values small enough to become subnormal once they keep decaying.
+fn flush_tiny(v: f32) -> f32 {
+    if v.abs() < 1e-20 {
+        0.0
+    } else {
+        v
+    }
+}
+
 /// Insert effects: 3-band biquad EQ, multimode filter, soft clipper, stereo chorus,
-/// tempo-synced ping-pong delay, room reverb, compressor and soft limiter — run in slot order
-/// with per-slot enable and mix.
+/// tempo-synced ping-pong delay, room reverb, compressor, soft limiter, phaser, flanger and noise
+/// gate — run in slot order with per-slot enable and mix, then an optional polarity flip.
 pub struct InsertFx {
     lp_l: Svf,
     lp_r: Svf,
@@ -536,6 +552,20 @@ pub struct InsertFx {
     chorus_r: Vec<f32>,
     cpos: usize,
     cphase: f32,
+    ph_x1: [[f32; PHASER_STAGES]; 2],
+    ph_y1: [[f32; PHASER_STAGES]; 2],
+    ph_wet: [f32; 2], // the last stage's output, fed back to the first stage
+    ph_coef: [f32; 2],
+    ph_count: usize,
+    ph_phase: f32,
+    flange_l: Vec<f32>,
+    flange_r: Vec<f32>,
+    fpos: usize,
+    fphase: f32,
+    gate_env: f32,
+    gate_open: bool,
+    gate_hold: usize, // samples left before an open gate may close
+    gate_gain: f32,
     comp_env: f32, // the compressor's level envelope: the stereo peak, rising at the attack rate and falling at the release rate
     delay_l: Vec<f32>,
     delay_r: Vec<f32>,
@@ -563,6 +593,7 @@ impl InsertFx {
     pub fn new(sr: f32) -> Self {
         let max_delay = (sr * 3.0) as usize;
         let max_chorus = ((sr * 0.05) as usize).max(64);
+        let max_flange = ((sr * 0.012) as usize).max(64);
         let comb_ms = [29.7f32, 37.1, 41.1, 43.7, 31.3, 39.9];
         let ap_ms = [5.0f32, 1.7];
         Self {
@@ -579,6 +610,20 @@ impl InsertFx {
             chorus_r: vec![0.0; max_chorus],
             cpos: 0,
             cphase: 0.0,
+            ph_x1: [[0.0; PHASER_STAGES]; 2],
+            ph_y1: [[0.0; PHASER_STAGES]; 2],
+            ph_wet: [0.0; 2],
+            ph_coef: [0.0; 2],
+            ph_count: 0,
+            ph_phase: 0.0,
+            flange_l: vec![0.0; max_flange],
+            flange_r: vec![0.0; max_flange],
+            fpos: 0,
+            fphase: 0.0,
+            gate_env: 0.0,
+            gate_open: false,
+            gate_hold: 0,
+            gate_gain: 0.0,
             comp_env: 0.0,
             delay_l: vec![0.0; max_delay],
             delay_r: vec![0.0; max_delay],
@@ -593,7 +638,7 @@ impl InsertFx {
     /// the per-sample stereo peak of another insert, which the compressor follows instead of its own input.
     #[allow(clippy::too_many_arguments)]
     pub fn process_insert(&mut self, l: &mut [f32], r: &mut [f32], ins: &Insert, live: LiveKnobs, key: Option<&[f32]>, beat_samples: f32, sr: f32) {
-        let mut seen = [false; 8];
+        let mut seen = [false; FxKind::ALL.len()];
         for s in 0..FX_SLOTS.min(ins.slots.len()) {
             let Some(kind) = ins.slots[s] else { continue };
             if !ins.slot_enabled.get(s).copied().unwrap_or(true) {
@@ -612,6 +657,9 @@ impl InsertFx {
                 FxKind::Reverb => 5,
                 FxKind::Compressor => 6,
                 FxKind::Limiter => 7,
+                FxKind::Phaser => 8,
+                FxKind::Flanger => 9,
+                FxKind::Gate => 10,
             };
             // Each effect holds one filter/delay state per insert, so run each kind once in its first enabled slot.
             if seen[kidx] {
@@ -635,6 +683,15 @@ impl InsertFx {
                         r[i] = r[i] * (1.0 - mix) + r[i].tanh() * mix;
                     }
                 }
+                FxKind::Phaser => self.apply_phaser(l, r, ins.phaser * mix, sr),
+                FxKind::Flanger => self.apply_flanger(l, r, ins.flanger * mix, sr),
+                FxKind::Gate => self.apply_gate(l, r, ins.gate_threshold_db, mix, sr),
+            }
+        }
+        if ins.invert {
+            for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                *a = -*a;
+                *b = -*b;
             }
         }
     }
@@ -728,6 +785,105 @@ impl InsertFx {
             self.cphase = (self.cphase + inc) % 1.0;
             l[i] = a * (1.0 - amount * 0.35) + wl * (amount * 0.65);
             r[i] = b * (1.0 - amount * 0.35) + wr * (amount * 0.65);
+        }
+    }
+
+    /// Phaser: four first-order all-pass stages in series per channel, y = c*x + x1 - c*y1 with
+    /// c = (t - 1) / (t + 1) and t = tan(pi * fc / sr). The corner fc sweeps exponentially between
+    /// 300 Hz and 2400 Hz with a 0.4 Hz sine LFO (the right channel a quarter cycle ahead); c is
+    /// recomputed every 32 samples. The last stage feeds back into the first at 0.5 * amount. Output is
+    /// dry * (1 - 0.5 * amount) + wet * 0.5 * amount.
+    fn apply_phaser(&mut self, l: &mut [f32], r: &mut [f32], amount: f32, sr: f32) {
+        if amount <= 0.001 {
+            return;
+        }
+        let inc = PHASER_LFO_HZ / sr;
+        for i in 0..l.len() {
+            if self.ph_count.is_multiple_of(PHASER_COEF_INTERVAL) {
+                for (ch, offset) in [0.0f32, 0.25].into_iter().enumerate() {
+                    let lfo = ((self.ph_phase + offset) * TAU).sin();
+                    let fc = PHASER_MIN_HZ * (PHASER_MAX_HZ / PHASER_MIN_HZ).powf(0.5 + 0.5 * lfo);
+                    let t = (std::f32::consts::PI * fc / sr).tan();
+                    self.ph_coef[ch] = (t - 1.0) / (t + 1.0);
+                }
+            }
+            self.ph_count = self.ph_count.wrapping_add(1);
+            self.ph_phase = (self.ph_phase + inc) % 1.0;
+            for (ch, buf) in [&mut *l, &mut *r].into_iter().enumerate() {
+                let dry = buf[i];
+                let c = self.ph_coef[ch];
+                let mut x = dry + self.ph_wet[ch] * 0.5 * amount;
+                for st in 0..PHASER_STAGES {
+                    let y = flush_tiny(c * x + self.ph_x1[ch][st] - c * self.ph_y1[ch][st]);
+                    self.ph_x1[ch][st] = x;
+                    self.ph_y1[ch][st] = y;
+                    x = y;
+                }
+                self.ph_wet[ch] = x;
+                buf[i] = dry * (1.0 - 0.5 * amount) + x * 0.5 * amount;
+            }
+        }
+    }
+
+    /// Flanger: a short modulated delay line per channel (12 ms of buffer). The delay is 3 ms +
+    /// 2 ms * sin(LFO) with a 0.25 Hz LFO (the right channel a quarter cycle ahead), read with linear
+    /// interpolation. 0.6 * amount of the delayed signal is written back into the line. Output is
+    /// dry * (1 - 0.5 * amount) + wet * 0.5 * amount.
+    fn apply_flanger(&mut self, l: &mut [f32], r: &mut [f32], amount: f32, sr: f32) {
+        if amount <= 0.001 {
+            return;
+        }
+        let n = self.flange_l.len();
+        let max_delay = (n - 2) as f32;
+        let inc = FLANGER_LFO_HZ / sr;
+        let feedback = 0.6 * amount;
+        for i in 0..l.len() {
+            for (ch, (buf, line)) in [(&mut *l, &mut self.flange_l), (&mut *r, &mut self.flange_r)].into_iter().enumerate() {
+                let offset = if ch == 0 { 0.0 } else { 0.25 };
+                let delay = (sr * (0.003 + 0.002 * ((self.fphase + offset) * TAU).sin())).clamp(1.0, max_delay);
+                let d0 = delay.floor() as usize;
+                let frac = delay - d0 as f32;
+                let wet = line[(self.fpos + n - d0) % n] * (1.0 - frac) + line[(self.fpos + n - d0 - 1) % n] * frac;
+                let dry = buf[i];
+                line[self.fpos] = flush_tiny(dry + wet * feedback);
+                buf[i] = dry * (1.0 - 0.5 * amount) + wet * 0.5 * amount;
+            }
+            self.fpos = (self.fpos + 1) % n;
+            self.fphase = (self.fphase + inc) % 1.0;
+        }
+    }
+
+    /// Noise gate: the stereo peak goes through an envelope follower (instant rise, 100 ms
+    /// release). The gate opens when the envelope is above the threshold and closes once it has stayed
+    /// below the threshold - 6 dB for a 20 ms hold. The gain moves toward 1 with a 2 ms time constant
+    /// and toward 0 with an 80 ms one. Output is dry * (1 - mix) + dry * gain * mix.
+    fn apply_gate(&mut self, l: &mut [f32], r: &mut [f32], threshold_db: f32, mix: f32, sr: f32) {
+        let open_level = 10f32.powf(threshold_db.clamp(-80.0, 0.0) / 20.0);
+        let close_level = open_level * 10f32.powf(-6.0 / 20.0);
+        let release = (-1.0 / (0.1 * sr)).exp();
+        let up = 1.0 - (-1.0 / (0.002 * sr)).exp();
+        let down = 1.0 - (-1.0 / (0.08 * sr)).exp();
+        let hold_samples = (0.02 * sr) as usize;
+        for i in 0..l.len() {
+            let level = l[i].abs().max(r[i].abs());
+            self.gate_env = flush_tiny(if level > self.gate_env { level } else { self.gate_env * release });
+            if self.gate_env > open_level {
+                self.gate_open = true;
+            }
+            if self.gate_env >= close_level {
+                self.gate_hold = hold_samples;
+            } else if self.gate_open {
+                if self.gate_hold > 0 {
+                    self.gate_hold -= 1;
+                } else {
+                    self.gate_open = false;
+                }
+            }
+            let (target, coef) = if self.gate_open { (1.0, up) } else { (0.0, down) };
+            self.gate_gain = flush_tiny(self.gate_gain + (target - self.gate_gain) * coef);
+            let g = (1.0 - mix) + self.gate_gain * mix;
+            l[i] *= g;
+            r[i] *= g;
         }
     }
 
@@ -1176,5 +1332,87 @@ mod tests {
         let fast = comp_settle(Compressor { attack_ms: 1.0, ..Compressor::default() }, 0.5, 441); // 10 ms in
         let slow = comp_settle(Compressor { attack_ms: 100.0, ..Compressor::default() }, 0.5, 441);
         assert!(fast < slow, "fast attack {fast} should be quieter than slow attack {slow} after 10 ms");
+    }
+
+    const FX_SR: f32 = 48000.0;
+
+    /// Runs `input` (the same on both channels) through `process_insert` in blocks of 256.
+    fn run_insert(fx: &mut InsertFx, ins: &Insert, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(input.len());
+        for chunk in input.chunks(256) {
+            let mut l = chunk.to_vec();
+            let mut r = chunk.to_vec();
+            fx.process_insert(&mut l, &mut r, ins, LiveKnobs::of(ins), None, FX_SR * 0.5, FX_SR);
+            out.extend_from_slice(&l);
+        }
+        out
+    }
+
+    fn sine(amp: f32, secs: f32) -> Vec<f32> {
+        (0..(FX_SR * secs) as usize).map(|i| amp * (std::f32::consts::TAU * 440.0 * i as f32 / FX_SR).sin()).collect()
+    }
+
+    fn peak(v: &[f32]) -> f32 {
+        v.iter().fold(0.0, |m, x| m.max(x.abs()))
+    }
+
+    fn modulation_effect_checks(kind: FxKind, set_amount: fn(&mut Insert, f32)) {
+        let input = sine(0.5, 1.0);
+        let mut ins = Insert::new(1);
+        let unloaded = run_insert(&mut InsertFx::new(FX_SR), &ins, &input);
+        assert!(unloaded.iter().zip(&input).all(|(a, b)| a.to_bits() == b.to_bits()), "{kind:?}: an empty slot leaves the signal alone");
+        ins.slots[0] = Some(kind);
+        set_amount(&mut ins, 1.0);
+        let mut fx = InsertFx::new(FX_SR);
+        let out = run_insert(&mut fx, &ins, &input);
+        let diff = out.iter().zip(&input).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(diff > 0.01, "{kind:?} changes the sound (max difference {diff})");
+        assert!(out.iter().all(|v| v.is_finite()), "{kind:?} stays finite");
+        assert!(peak(&out) <= 1.5, "{kind:?} peak {}", peak(&out));
+        let tail = run_insert(&mut fx, &ins, &vec![0.0; (FX_SR * 2.0) as usize]);
+        assert!(tail[tail.len() - 256..].iter().all(|v| *v == 0.0 || v.abs() < 1e-12), "{kind:?} decays to silence");
+    }
+
+    #[test]
+    fn phaser_changes_the_sound_stays_bounded_and_decays() {
+        modulation_effect_checks(FxKind::Phaser, |ins, v| ins.phaser = v);
+    }
+
+    #[test]
+    fn flanger_changes_the_sound_stays_bounded_and_decays() {
+        modulation_effect_checks(FxKind::Flanger, |ins, v| ins.flanger = v);
+    }
+
+    #[test]
+    fn gate_closes_below_the_threshold_and_opens_above_it() {
+        let mut ins = Insert::new(1);
+        ins.slots[0] = Some(FxKind::Gate);
+        ins.gate_threshold_db = -40.0;
+        let quiet = run_insert(&mut InsertFx::new(FX_SR), &ins, &sine(0.001, 0.4));
+        assert!(peak(&quiet[(FX_SR * 0.3) as usize..]) < 0.0001, "a -60 dBFS tone is gated");
+        let loud = run_insert(&mut InsertFx::new(FX_SR), &ins, &sine(0.1, 0.2));
+        let p = peak(&loud[(FX_SR * 0.05) as usize..]);
+        assert!((20.0 * (p / 0.1).log10()).abs() < 1.0, "a -20 dBFS tone passes: peak {p}");
+    }
+
+    #[test]
+    fn gate_with_no_mix_or_no_slot_is_transparent() {
+        let input = sine(0.001, 0.2);
+        let mut ins = Insert::new(1);
+        let unloaded = run_insert(&mut InsertFx::new(FX_SR), &ins, &input);
+        assert!(unloaded.iter().zip(&input).all(|(a, b)| a.to_bits() == b.to_bits()));
+        ins.slots[0] = Some(FxKind::Gate);
+        ins.slot_mix[0] = 0.0;
+        let dry = run_insert(&mut InsertFx::new(FX_SR), &ins, &input);
+        assert!(dry.iter().zip(&input).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn invert_negates_the_output_even_with_no_slot_loaded() {
+        let input = sine(0.5, 0.1);
+        let mut ins = Insert::new(1);
+        ins.invert = true;
+        let out = run_insert(&mut InsertFx::new(FX_SR), &ins, &input);
+        assert!(out.iter().zip(&input).all(|(a, b)| *a == -*b));
     }
 }

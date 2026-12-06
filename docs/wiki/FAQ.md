@@ -16,7 +16,7 @@
 
 ## An effect knob does nothing
 
-The CUTOFF, DELAY and REVERB knobs of a mixer track only work while the matching effect is loaded
+The CUTOFF, DELAY, REVERB, PHS, FLG and GATE knobs of a mixer track only work while the matching effect is loaded
 in one of the track's ten slots. In the app they are greyed out until you load it (choose it in a
 slot, or click it in the browser's Effects list). Over the CLI use `mixer.load_fx`, then `mixer.set`.
 The soft limiter only does something on Master.

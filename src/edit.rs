@@ -486,6 +486,92 @@ pub fn legato_notes(notes: &mut [Note], sel: &Selection) {
     }
 }
 
+/// Joins runs of targeted notes on one key that touch or overlap into a single note from the run's
+/// first start to its furthest end, keeping the first note's velocity and muted flag. Other notes
+/// stay as they are.
+pub fn glue_notes(notes: &mut Vec<Note>, sel: &Selection) -> Selection {
+    let targets = target_indices(notes.len(), sel);
+    let mut order = targets.clone();
+    order.sort_by_key(|&i| (notes[i].key, notes[i].start, i));
+    let mut merged: Vec<Option<Note>> = notes.iter().copied().map(Some).collect();
+    let mut head: Option<usize> = None;
+    for &i in &order {
+        let n = notes[i];
+        match head.and_then(|h| merged[h].map(|m| (h, m))).filter(|(_, m)| m.key == n.key && n.start <= m.start + m.len) {
+            Some((h, m)) => {
+                let end = (m.start + m.len).max(n.start + n.len);
+                merged[h] = Some(Note { len: end - m.start, ..m });
+                merged[i] = None;
+            }
+            None => head = Some(i),
+        }
+    }
+    let mut out = Vec::with_capacity(notes.len());
+    let mut new_sel = Vec::new();
+    for (i, n) in merged.into_iter().enumerate() {
+        if let Some(n) = n {
+            if targets.binary_search(&i).is_ok() {
+                new_sel.push(out.len());
+            }
+            out.push(n);
+        }
+    }
+    *notes = out;
+    if sel.is_empty() {
+        Selection::default()
+    } else {
+        Selection::from(new_sel)
+    }
+}
+
+/// Adds a grace note `offset` ticks long just before each targeted note that starts at or after
+/// `offset`: same key and muted flag, at 0.6 times the velocity. The selection afterwards holds the
+/// original notes, not the grace notes.
+pub fn flam_notes(notes: &mut Vec<Note>, sel: &Selection, offset: u32) -> Selection {
+    let targets = target_indices(notes.len(), sel);
+    let mut out = Vec::with_capacity(notes.len() * 2);
+    let mut new_sel = Vec::new();
+    for (i, n) in notes.iter().copied().enumerate() {
+        let targeted = targets.binary_search(&i).is_ok();
+        if targeted && offset > 0 && n.start >= offset {
+            out.push(Note { start: n.start - offset, len: offset, vel: n.vel * 0.6, ..n });
+        }
+        if targeted {
+            new_sel.push(out.len());
+        }
+        out.push(n);
+    }
+    *notes = out;
+    if sel.is_empty() {
+        Selection::default()
+    } else {
+        Selection::from(new_sel)
+    }
+}
+
+/// Multiplies the velocity of targeted notes by `factor`, keeping it within 0.05..=1.0.
+pub fn scale_velocity(notes: &mut [Note], sel: &Selection, factor: f32) {
+    for i in target_indices(notes.len(), sel) {
+        notes[i].vel = (notes[i].vel * factor).clamp(0.05, 1.0);
+    }
+}
+
+/// Every note that is not in `sel`.
+pub fn invert_selection(len: usize, sel: &Selection) -> Selection {
+    Selection::from((0..len).filter(|&i| !sel.contains(i)).collect())
+}
+
+/// Every muted note.
+pub fn select_muted(notes: &[Note]) -> Selection {
+    Selection::from(notes.iter().enumerate().filter(|(_, n)| n.muted).map(|(i, _)| i).collect())
+}
+
+/// Every note on a key that a selected note is on. An empty selection gives an empty one.
+pub fn select_same_keys(notes: &[Note], sel: &Selection) -> Selection {
+    let keys: Vec<u8> = sel.indexes().iter().filter_map(|&i| notes.get(i)).map(|n| n.key).collect();
+    Selection::from(notes.iter().enumerate().filter(|(_, n)| keys.contains(&n.key)).map(|(i, _)| i).collect())
+}
+
 /// Reverses targeted notes in time within their bounding span.
 pub fn flip_horizontal(notes: &mut [Note], sel: &Selection) {
     let targets = target_indices(notes.len(), sel);
@@ -1238,5 +1324,65 @@ mod tests {
         assert_eq!(written, Some(StepRect { ch0: 0, ch1: 0, s0: 4, s1: 7 }));
         assert_eq!(data[0].steps.len(), 8);
         assert_eq!(copy_steps(&data, StepRect { ch0: 0, ch1: 0, s0: 4, s1: 7 }, 8).rows, vec![vec![0.5; 4]]);
+    }
+
+    fn note(key: u8, start: u32, len: u32, vel: f32) -> Note {
+        Note { key, start, len, vel, muted: false }
+    }
+
+    #[test]
+    fn glue_joins_touching_and_overlapping_notes_per_key() {
+        let mut notes = vec![note(72, 0, 24, 0.9), note(72, 24, 24, 0.5), note(72, 40, 40, 0.3), note(72, 200, 24, 0.7), note(60, 24, 24, 0.4)];
+        let sel = glue_notes(&mut notes, &Selection::default());
+        assert!(sel.is_empty());
+        assert_eq!(notes, vec![note(72, 0, 80, 0.9), note(72, 200, 24, 0.7), note(60, 24, 24, 0.4)]);
+    }
+
+    #[test]
+    fn glue_leaves_untargeted_notes_alone() {
+        let mut notes = vec![note(72, 0, 24, 0.9), note(72, 24, 24, 0.5), note(72, 48, 24, 0.5), note(72, 72, 24, 0.5)];
+        let sel = glue_notes(&mut notes, &Selection::from(vec![0, 1]));
+        assert_eq!(notes, vec![note(72, 0, 48, 0.9), note(72, 48, 24, 0.5), note(72, 72, 24, 0.5)]);
+        assert_eq!(sel, Selection::from(vec![0]));
+    }
+
+    #[test]
+    fn flam_adds_a_quiet_grace_note_before_each_note() {
+        let mut notes = vec![note(60, 0, 24, 1.0), note(62, 96, 24, 0.5)];
+        let sel = flam_notes(&mut notes, &Selection::from(vec![0, 1]), 6);
+        assert_eq!(notes.len(), 3, "the note at tick 0 gets no grace note");
+        assert_eq!(notes[1], Note { key: 62, start: 90, len: 6, vel: 0.3, muted: false });
+        assert_eq!(notes[2], note(62, 96, 24, 0.5));
+        assert_eq!(sel, Selection::from(vec![0, 2]));
+    }
+
+    #[test]
+    fn flam_with_a_selection_only_touches_the_selected_notes() {
+        let mut notes = vec![note(60, 48, 24, 1.0), note(62, 96, 24, 0.5)];
+        let sel = flam_notes(&mut notes, &Selection::from(vec![1]), 6);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[sel.indexes()[0]], note(62, 96, 24, 0.5));
+    }
+
+    #[test]
+    fn scale_velocity_clamps_at_both_ends() {
+        let mut notes = vec![note(60, 0, 24, 0.95), note(62, 0, 24, 0.051), note(64, 0, 24, 0.5)];
+        scale_velocity(&mut notes, &Selection::from(vec![0, 1]), 1.1);
+        assert_eq!(notes[0].vel, 1.0);
+        assert!((notes[1].vel - 0.0561).abs() < 1e-6);
+        assert_eq!(notes[2].vel, 0.5);
+        scale_velocity(&mut notes, &Selection::default(), 0.01);
+        assert!(notes.iter().all(|n| n.vel == 0.05));
+    }
+
+    #[test]
+    fn selection_tools_pick_the_right_notes() {
+        let mut notes = vec![note(60, 0, 24, 1.0), note(62, 24, 24, 1.0), note(60, 48, 24, 1.0)];
+        notes[1].muted = true;
+        assert_eq!(invert_selection(3, &Selection::from(vec![0])), Selection::from(vec![1, 2]));
+        assert_eq!(invert_selection(3, &Selection::default()), Selection::all(3));
+        assert_eq!(select_muted(&notes), Selection::from(vec![1]));
+        assert_eq!(select_same_keys(&notes, &Selection::from(vec![2])), Selection::from(vec![0, 2]));
+        assert!(select_same_keys(&notes, &Selection::default()).is_empty());
     }
 }

@@ -17,7 +17,7 @@ BeatCraft is **early alpha**. Today it can:
 - write melodies in a piano roll;
 - arrange pattern clips on a playlist, in pattern mode or song mode;
 - mix on Master, 125 inserts and a Current track, with ten effect slots each (low-pass filter,
-  ping-pong delay, room reverb, soft limiter);
+  ping-pong delay, room reverb, soft limiter, phaser, flanger, noise gate);
 - play eleven built-in instruments;
 - save projects as `.beatcraft.json` files and render the song to a 44.1 kHz WAV file;
 - run 43 commands from the CLI and an MCP server;

@@ -178,6 +178,10 @@ impl App {
                 if widgets::knob(ui, &mut ins.stereo_sep, -1.0, 1.0, 0.0, 18.0, Color32::from_rgb(0x88, 0xb8, 0xe8), "Stereo separation (-100% mono / +100% wide)") {
                     self.dirty = true;
                 }
+                if widgets::flat_button(ui, "Ø", ins.invert, 18.0, 16.0, col::ACCENT).on_hover_text("Invert polarity").clicked() {
+                    ins.invert = !ins.invert;
+                    self.dirty = true;
+                }
             });
             // Bus routing & parallel Aux Send row (inserts 1..=125)
             if is_insert {
@@ -261,6 +265,7 @@ impl App {
                 }
             });
             ui.add_space(3.0);
+            let (hphs, hflg, hgate) = (ins.fx_mix(FxKind::Phaser).is_some(), ins.fx_mix(FxKind::Flanger).is_some(), ins.fx_mix(FxKind::Gate).is_some());
             let (heq, hf, hdrv, hchr, hd, hr, hcmp) = (
                 ins.fx_mix(FxKind::Eq).is_some(),
                 ins.fx_mix(FxKind::Filter).is_some(),
@@ -305,18 +310,22 @@ impl App {
             }
             // Core effect knobs strip
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for (label, v, def, on, c) in [
-                    ("CUT", &mut ins.lowpass, 1.0, hf, Color32::from_rgb(0x7a, 0xb8, 0xe8)),
-                    ("DRV", &mut ins.drive, 0.35, hdrv, col::RED),
-                    ("CHR", &mut ins.chorus, 0.35, hchr, Color32::from_rgb(0x6c, 0xc8, 0xc4)),
-                    ("DLY", &mut ins.delay, 0.0, hd, col::GREEN),
-                    ("REV", &mut ins.reverb, 0.0, hr, Color32::from_rgb(0xb0, 0x8a, 0xe0)),
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let gate_tip = format!("Noise gate threshold: {:.0} dB (drag, double-click resets)", ins.gate_threshold_db);
+                for (label, v, (lo, hi), def, on, c, tip) in [
+                    ("CUT", &mut ins.lowpass, (0.0, 1.0), 1.0, hf, Color32::from_rgb(0x7a, 0xb8, 0xe8), "CUT".to_string()),
+                    ("DRV", &mut ins.drive, (0.0, 1.0), 0.35, hdrv, col::RED, "DRV".to_string()),
+                    ("CHR", &mut ins.chorus, (0.0, 1.0), 0.35, hchr, Color32::from_rgb(0x6c, 0xc8, 0xc4), "CHR".to_string()),
+                    ("PHS", &mut ins.phaser, (0.0, 1.0), 0.5, hphs, Color32::from_rgb(0xe0, 0x9a, 0xc8), "Phaser amount".to_string()),
+                    ("FLG", &mut ins.flanger, (0.0, 1.0), 0.5, hflg, Color32::from_rgb(0xe8, 0xc8, 0x6a), "Flanger amount".to_string()),
+                    ("GATE", &mut ins.gate_threshold_db, (-80.0, 0.0), -40.0, hgate, Color32::from_rgb(0x9a, 0xd8, 0x8a), gate_tip),
+                    ("DLY", &mut ins.delay, (0.0, 1.0), 0.0, hd, col::GREEN, "DLY".to_string()),
+                    ("REV", &mut ins.reverb, (0.0, 1.0), 0.0, hr, Color32::from_rgb(0xb0, 0x8a, 0xe0), "REV".to_string()),
                 ] {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.add_enabled_ui(on, |ui| {
-                            if widgets::knob(ui, v, 0.0, 1.0, def, 24.0, if on { c } else { col::DIM }, label) {
+                            if widgets::knob(ui, v, lo, hi, def, 24.0, if on { c } else { col::DIM }, &tip) {
                                 self.dirty = true;
                             }
                         });

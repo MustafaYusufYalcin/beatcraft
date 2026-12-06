@@ -63,8 +63,14 @@ existed open with every step neutral, so they sound the same.
 - An **automation clip** is a curve on a playlist track that drives one control: the master volume,
   the tempo, a channel's volume, pan or cutoff, or a mixer track's volume (and, from the command
   line, a mixer track's filter, delay or reverb amount). Values are 0 to 1 in the control's own
-  range and are joined by straight lines; before the first point and after the last the curve holds
-  flat. Automation plays in **song mode only**.
+  range; before the first point and after the last the curve holds flat. Automation plays in **song
+  mode only**.
+- Each point has a **shape** for the segment that starts at it and runs to the next point (shift-click
+  a point to cycle it): *Line* joins the two values with a straight line, *Hold* keeps the first value
+  for the whole segment and jumps to the next at that point's tick, and *Smooth* eases in and out with
+  the smoothstep `s = 3t² − 2t³` of the position `t` (0 to 1) along the segment, so the value is
+  `a + (b − a) · s`. A 0 to 1 segment over 100 ticks is 0.5 at tick 50 as a line or a smooth curve, and
+  0.25 against 0.15625 at tick 25. Lanes and clips share this.
 - The curve is read once per 64-sample block. Where two clips with the same target overlap, the one
   added later wins; a clip wins over an automation lane. A clip on a muted playlist track does
   nothing. Outside every clip the control has its own value again.
@@ -206,6 +212,15 @@ The low-pass filter, echo delay and room reverb take their amounts from the trac
 | Room reverb | A small reverb made of six comb filters and two all-pass filters. The amount is the wet level |
 | Compressor | A feed-forward compressor with a hard knee. A stereo-linked peak detector feeds an envelope follower: the envelope rises at the attack time and falls at the release time. Above the threshold each dB of overshoot on the envelope leaves 1/ratio dB, and the makeup gain is added after that. The track's five `comp_*` settings set it; the slot's mix blends the result with the dry signal. With a **sidechain** source (`comp_sidechain`), the detector hears that other insert's output instead of its own track, so a kick can duck a pad; the source is always processed before the track it keys. An envelope that has decayed below 10^-9 is set to exactly 0 |
 | Soft limiter | `tanh` rounds off peaks smoothly at its place in the slot order. Master has one by default |
+| Phaser | Four first-order all-pass stages in series on each channel, `y = c·x + x₁ − c·y₁` with `c = (t − 1) / (t + 1)` and `t = tan(π · fc / sample rate)`. The corner `fc` sweeps exponentially between 300 Hz and 2400 Hz with a 0.4 Hz sine LFO, the right channel a quarter cycle ahead; `c` is recomputed every 32 samples. The last stage feeds back into the first at 0.5 × the amount. The output is `dry · (1 − 0.5w) + wet · 0.5w`, where `w` is the `phaser` amount times the slot's mix |
+| Flanger | A short modulated delay per channel (12 ms of buffer): the delay is 3 ms + 2 ms · sin(LFO) with a 0.25 Hz LFO, the right channel a quarter cycle ahead, read with linear interpolation like the chorus. 0.6 × the amount of the delayed signal is written back into the line. The output is `dry · (1 − 0.5w) + wet · 0.5w`, where `w` is the `flanger` amount times the slot's mix |
+| Noise gate | The stereo peak goes through an envelope follower with an instant rise and a 100 ms release. The gate opens when the envelope is above the threshold (`gate_threshold`, -80 to 0 dB) and closes once it has stayed below the threshold − 6 dB for a 20 ms hold. The gain moves toward 1 with a 2 ms time constant and toward 0 with an 80 ms one. The output is `dry · (1 − mix) + dry · gain · mix` |
+
+The phaser, flanger and gate hold state that decays to zero; values below 1e-20 are flushed to 0 so no
+subnormal numbers linger.
+
+**Polarity invert.** The Ø button of a mixer track (`invert`) negates both channels of the track's
+output after its whole slot chain, whether or not any effect is loaded.
 
 ## WAV export
 

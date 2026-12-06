@@ -512,7 +512,7 @@ mod tests {
         // a pattern export plays no automation, as pattern playback doesn't
         assert_eq!(tempos(&export_bytes(&p, Some(0)).unwrap()), [(0, us(120.0))]);
         // a ramp writes many changes that end near the target
-        p.auto_clips[0].points = vec![AutoPoint { tick: 0, value: tempo_to_unit(120.0) }, AutoPoint { tick: 2 * BAR_TICKS, value: tempo_to_unit(160.0) }];
+        p.auto_clips[0].points = vec![AutoPoint::new(0, tempo_to_unit(120.0)), AutoPoint::new(2 * BAR_TICKS, tempo_to_unit(160.0))];
         let t = tempos(&export_bytes(&p, None).unwrap());
         assert!(t.len() > 10, "{t:?}");
         assert!(t.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1), "a rising tempo: {t:?}");

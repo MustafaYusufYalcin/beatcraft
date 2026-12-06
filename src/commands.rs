@@ -51,12 +51,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: "automation.set_points",
-        params: "{clip, points: [{tick, value: 0..1}, ...]}",
-        help: "Replace an automation clip's curve. Ticks count from the clip's start (96 per beat, up to its length); values are linear between points.",
+        params: "{clip, points: [{tick, value: 0..1, shape?: linear|hold|smooth}, ...]}",
+        help: "Replace an automation clip's curve. Ticks count from the clip's start (96 per beat, up to its length). A point's shape is how the segment that starts there reaches the next point: a straight line (default, and the [tick, value] pair form), a hold that jumps at the next point, or a smooth ease. Returns the clip with every point's shape.",
     },
     CommandSpec { id: "automation.remove", params: "{clip}", help: "Remove an automation clip." },
-    CommandSpec { id: "mixer.set", params: "{insert, volume?: 0..1, pan?, mute?, solo?, lowpass?, delay?, reverb?, eq_low?, eq_mid?, eq_high?, drive?, chorus?, comp?, comp_threshold?, comp_ratio?, comp_attack?, comp_release?, comp_makeup?, comp_sidechain?: insert|null, stereo_sep?, route_to?, send_to?, send_amount?}", help: "Change a mixer track (0 = Master)." },
-    CommandSpec { id: "mixer.load_fx", params: "{insert, slot: 0..9, fx: eq|filter|drive|chorus|delay|reverb|compressor|limiter|none}", help: "Load an effect into a mixer slot." },
+    CommandSpec { id: "mixer.set", params: "{insert, volume?: 0..1, pan?, mute?, solo?, lowpass?, delay?, reverb?, eq_low?, eq_mid?, eq_high?, drive?, chorus?, phaser?: 0..1, flanger?: 0..1, gate_threshold?: -80..0 (dB), invert?: true|false, comp?, comp_threshold?, comp_ratio?, comp_attack?, comp_release?, comp_makeup?, comp_sidechain?: insert|null, stereo_sep?, route_to?, send_to?, send_amount?}", help: "Change a mixer track (0 = Master). phaser and flanger are the effect amounts, gate_threshold the noise gate threshold in dB and invert flips the track's polarity; the first three only sound while their effect is loaded in a slot. The reply includes those four values." },
+    CommandSpec { id: "mixer.load_fx", params: "{insert, slot: 0..9, fx: eq|filter|drive|chorus|delay|reverb|compressor|limiter|phaser|flanger|gate|none}", help: "Load an effect into a mixer slot." },
     CommandSpec { id: "transport.metronome", params: "{on: true|false}", help: "Turn the metronome click on or off for live playback (saved with the project)." },
     CommandSpec { id: "transport.count_in", params: "{bars: 0|1|2|4}", help: "Set the count-in before live playback: clicks for that many bars (0 = off). Not used in exports." },
     CommandSpec { id: "transport.set_loop", params: "{from_bar?, to_bar?}", help: "Set the loop range in bars (to_bar is exclusive); both absent or null clears it. The same range as the playlist ruler." },
@@ -299,12 +299,13 @@ fn auto_clip_json(i: usize, c: &AutomationClip) -> Value {
     json!({
         "clip": i, "track": c.track, "target": target_id(c.target),
         "bar": f64::from(c.start) / bar, "bars": f64::from(c.len) / bar, "len_ticks": c.len, "muted": c.muted,
-        "points": c.points.iter().map(|pt| json!({"tick": pt.tick, "value": pt.value})).collect::<Vec<_>>(),
+        "points": c.points.iter().map(|pt| json!({"tick": pt.tick, "value": pt.value, "shape": pt.shape.id()})).collect::<Vec<_>>(),
     })
 }
 
-/// The points of `automation.set_points`: each `{tick, value}` (or `[tick, value]`), with the tick a
-/// whole number from 0 to the clip's length and the value from 0 to 1. Anything else is refused.
+/// The points of `automation.set_points`: each `{tick, value, shape}` (or the linear pair
+/// `[tick, value]`), with the tick a whole number from 0 to the clip's length, the value from 0 to 1
+/// and the optional shape `linear`, `hold` or `smooth`. Anything else is refused.
 fn auto_points(v: Option<&Value>, len: u32) -> Result<Vec<AutoPoint>, String> {
     let list = v.and_then(Value::as_array).ok_or("missing `points` (a list of {tick, value})")?;
     if list.is_empty() {
@@ -322,7 +323,12 @@ fn auto_points(v: Option<&Value>, len: u32) -> Result<Vec<AutoPoint>, String> {
         };
         let tick = tick.as_u64().filter(|t| *t <= u64::from(len)).ok_or_else(|| format!("point {k}: `tick` must be a whole number from 0 to the clip's length ({len})"))?;
         let value = value.as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or_else(|| format!("point {k}: `value` must be from 0 to 1"))?;
-        out.push(AutoPoint { tick: tick as u32, value: value as f32 });
+        let mut point = AutoPoint::new(tick as u32, value as f32);
+        if let Some(shape) = pt.get("shape").filter(|s| !s.is_null()) {
+            let id = shape.as_str().unwrap_or_default();
+            point.shape = CurveShape::ALL.into_iter().find(|s| s.id() == id).ok_or_else(|| format!("point {k}: `shape` must be linear, hold or smooth"))?;
+        }
+        out.push(point);
     }
     out.sort_by_key(|pt| pt.tick);
     Ok(out)
@@ -710,6 +716,7 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
                 comp_param(a, "comp_release", Compressor::RELEASE_MS)?,
                 comp_param(a, "comp_makeup", Compressor::MAKEUP_DB)?,
             ];
+            let fx_new = [comp_param(a, "phaser", (0.0, 1.0))?, comp_param(a, "flanger", (0.0, 1.0))?, comp_param(a, "gate_threshold", (-80.0, 0.0))?];
             // A route or send that would close a loop is refused before anything changes, as the mixer window refuses it.
             let mut targets = Vec::new();
             if let Some(v) = opt_num(a, "route_to") {
@@ -795,6 +802,14 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
                     *slot = (v as f32).clamp(0.0, 1.0);
                 }
             }
+            for (slot, v) in [(&mut m.phaser, fx_new[0]), (&mut m.flanger, fx_new[1]), (&mut m.gate_threshold_db, fx_new[2])] {
+                if let Some(v) = v {
+                    *slot = v;
+                }
+            }
+            if let Some(v) = a.get("invert").and_then(Value::as_bool) {
+                m.invert = v;
+            }
             for (k, slot) in [("eq_low", &mut m.eq_low), ("eq_mid", &mut m.eq_mid), ("eq_high", &mut m.eq_high)] {
                 if let Some(v) = opt_num(a, k) {
                     *slot = (v as f32).clamp(-12.0, 12.0);
@@ -831,7 +846,7 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
             p.sanitize();
             let m = &p.mixer[i];
             Ok(
-                json!({"insert": i, "name": m.name, "volume_db": fader_db(m.volume), "pan": m.pan, "mute": m.mute, "solo": m.solo, "route_to": m.route_to, "send_to": m.send_to, "comp_sidechain": m.comp_sidechain}),
+                json!({"insert": i, "name": m.name, "volume_db": fader_db(m.volume), "pan": m.pan, "mute": m.mute, "solo": m.solo, "route_to": m.route_to, "send_to": m.send_to, "comp_sidechain": m.comp_sidechain, "phaser": m.phaser, "flanger": m.flanger, "gate_threshold": m.gate_threshold_db, "invert": m.invert}),
             )
         }
         "mixer.load_fx" => {
@@ -846,6 +861,9 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
                 "reverb" => Some(FxKind::Reverb),
                 "compressor" | "comp" => Some(FxKind::Compressor),
                 "limiter" => Some(FxKind::Limiter),
+                "phaser" => Some(FxKind::Phaser),
+                "flanger" => Some(FxKind::Flanger),
+                "gate" => Some(FxKind::Gate),
                 "none" | "" => None,
                 f => return Err(format!("unknown effect `{f}`")),
             };
@@ -1537,8 +1555,41 @@ mod tests {
         }
         run_ok(&mut p, "mixer.load_fx", json!({"insert": 2, "slot": 3, "fx": "none"}));
         assert_eq!(p.mixer[2].slots[3], None);
-        assert!(run_err(&mut p, "mixer.load_fx", json!({"insert": 2, "slot": 3, "fx": "phaser"})).contains("unknown effect"));
+        assert!(run_err(&mut p, "mixer.load_fx", json!({"insert": 2, "slot": 3, "fx": "zigzag"})).contains("unknown effect"));
         run_err(&mut p, "mixer.load_fx", json!({"insert": 2, "slot": 10, "fx": "delay"}));
+    }
+
+    #[test]
+    fn mixer_loads_the_phaser_flanger_and_gate() {
+        let mut p = Project::empty();
+        for (name, kind, label) in [("phaser", FxKind::Phaser, "Phaser"), ("flanger", FxKind::Flanger, "Flanger"), ("gate", FxKind::Gate, "Noise gate")] {
+            let r = run_ok(&mut p, "mixer.load_fx", json!({"insert": 2, "slot": 4, "fx": name}));
+            assert_eq!((p.mixer[2].slots[4], r["fx"].as_str()), (Some(kind), Some(label)));
+        }
+    }
+
+    #[test]
+    fn mixer_set_takes_the_new_effect_values_and_refuses_out_of_range_ones() {
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "mixer.set", json!({"insert": 1, "phaser": 0.8, "flanger": 0.2, "gate_threshold": -55, "invert": true}));
+        let m = &p.mixer[1];
+        assert_eq!((m.phaser, m.flanger, m.gate_threshold_db, m.invert), (0.8, 0.2, -55.0, true));
+        assert_eq!((r["phaser"].as_f64(), r["gate_threshold"].as_f64(), r["invert"].as_bool()), (Some(0.800000011920929), Some(-55.0), Some(true)));
+        let before = p.mixer[1].clone();
+        for bad in [
+            json!({"phaser": 1.5}),
+            json!({"flanger": -0.1}),
+            json!({"gate_threshold": 3}),
+            json!({"gate_threshold": -90}),
+            json!({"volume": 0.1, "phaser": 0.1, "gate_threshold": 1}),
+        ] {
+            let mut params = bad.clone();
+            params["insert"] = json!(1);
+            run_err(&mut p, "mixer.set", params);
+            assert_eq!(p.mixer[1], before, "{bad} left the insert unchanged");
+        }
+        run_ok(&mut p, "mixer.set", json!({"insert": 1, "invert": false}));
+        assert!(!p.mixer[1].invert);
     }
 
     #[test]
@@ -1919,6 +1970,25 @@ mod tests {
     }
 
     #[test]
+    fn set_points_stores_shapes_and_refuses_unknown_ones() {
+        let mut p = Project::empty();
+        run_ok(&mut p, "automation.add", json!({"track": 0, "bar": 0, "bars": 2, "target": "master.volume"}));
+        let r = run_ok(
+            &mut p,
+            "automation.set_points",
+            json!({"clip": 0, "points": [{"tick": 0, "value": 0, "shape": "hold"}, [96, 1.0], {"tick": 192, "value": 0.5, "shape": "smooth"}]}),
+        );
+        let shapes: Vec<CurveShape> = p.auto_clips[0].points.iter().map(|pt| pt.shape).collect();
+        assert_eq!(shapes, vec![CurveShape::Hold, CurveShape::Linear, CurveShape::Smooth]);
+        assert_eq!(r["points"][0]["shape"], "hold");
+        assert_eq!(r["points"][1]["shape"], "linear");
+        let before = p.auto_clips[0].points.clone();
+        let e = run_err(&mut p, "automation.set_points", json!({"clip": 0, "points": [[0, 0.1], {"tick": 10, "value": 0.2, "shape": "zigzag"}]}));
+        assert!(e.contains("point 1") && e.contains("shape"), "{e}");
+        assert_eq!(p.auto_clips[0].points, before);
+    }
+
+    #[test]
     fn automation_add_set_points_and_remove() {
         let mut p = Project::empty();
         let r = run_ok(&mut p, "automation.add", json!({"track": 2, "bar": 1, "bars": 2, "target": "master.volume"}));
@@ -1928,11 +1998,11 @@ mod tests {
         let c = &p.auto_clips[0];
         assert_eq!((c.track, c.start, c.len), (2, BAR_TICKS, 2 * BAR_TICKS));
         // the curve starts flat at the target's own value
-        assert_eq!(c.points, vec![AutoPoint { tick: 0, value: p.master_volume }, AutoPoint { tick: 2 * BAR_TICKS, value: p.master_volume }]);
+        assert_eq!(c.points, vec![AutoPoint::new(0, p.master_volume), AutoPoint::new(2 * BAR_TICKS, p.master_volume)]);
 
         let r = run_ok(&mut p, "automation.set_points", json!({"clip": 0, "points": [{"tick": 384, "value": 1.0}, [0, 0.0]]}));
-        assert_eq!(r["points"], json!([{"tick": 0, "value": 0.0}, {"tick": 384, "value": 1.0}]));
-        assert_eq!(p.auto_clips[0].points[1], AutoPoint { tick: 384, value: 1.0 });
+        assert_eq!(r["points"], json!([{"tick": 0, "value": 0.0, "shape": "linear"}, {"tick": 384, "value": 1.0, "shape": "linear"}]));
+        assert_eq!(p.auto_clips[0].points[1], AutoPoint::new(384, 1.0));
 
         let r = run_ok(&mut p, "automation.add", json!({"track": 0, "bar": 0, "target": "channel.1.pan"}));
         assert_eq!(r["clip"], json!(1));
