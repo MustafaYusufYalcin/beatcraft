@@ -3,6 +3,8 @@
 use crate::app::{App, Focus, NoteDrag, PianoTool};
 use crate::edit::{self, ChordStamp, Scale, Selection, Snap};
 use crate::engine::Cmd;
+use crate::glass;
+use crate::glass::WindowExt as _;
 use crate::model::*;
 use crate::widgets::{self, col};
 use egui::{pos2, vec2, Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind};
@@ -22,13 +24,13 @@ impl App {
         }
         let mut open = self.show_piano;
         let title = format!("Piano roll  ·  {}  ·  {}", self.project.channels[ci].name, self.project.patterns[self.current_pattern].name);
-        egui::Window::new(title)
-            .id(egui::Id::new("piano"))
-            .open(&mut open)
-            .default_pos(pos2(920.0, 266.0))
-            .default_size(vec2(660.0, 354.0))
-            .resizable(true)
-            .show(ctx, |ui| self.piano_contents(ui));
+        egui::Window::new(title).id(egui::Id::new("piano")).open(&mut open).default_pos(pos2(920.0, 266.0)).default_size(vec2(660.0, 354.0)).resizable(true).glass(ctx).show(
+            ctx,
+            |ui| {
+                glass::window_surface(ui, egui::Id::new("piano"));
+                self.piano_contents(ui)
+            },
+        );
         self.show_piano = open;
     }
 
@@ -181,13 +183,13 @@ impl App {
         // Row 2: chord stamp, scale highlighting/lock, zoom
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new("Stamp").size(10.5).color(col::DIM));
+            ui.label(RichText::new("Stamp").size(10.5).color(col::dim()));
             egui::ComboBox::from_id_salt("pr_stamp").selected_text(self.chord_stamp.label()).width(60.0).show_ui(ui, |ui| {
                 for cs in ChordStamp::ALL {
                     ui.selectable_value(&mut self.chord_stamp, cs, cs.label());
                 }
             });
-            ui.label(RichText::new("Scale").size(10.5).color(col::DIM));
+            ui.label(RichText::new("Scale").size(10.5).color(col::dim()));
             egui::ComboBox::from_id_salt("pr_root").selected_text(ROOT_NAMES[(self.piano_root % 12) as usize]).width(38.0).show_ui(ui, |ui| {
                 for (i, name) in ROOT_NAMES.iter().enumerate() {
                     ui.selectable_value(&mut self.piano_root, i as u8, *name);
@@ -204,7 +206,7 @@ impl App {
                 self.snap_to_scale = !self.snap_to_scale;
             }
             ui.add_space(4.0);
-            ui.label(RichText::new("Zoom").size(10.5).color(col::DIM));
+            ui.label(RichText::new("Zoom").size(10.5).color(col::dim()));
             ui.add(egui::Slider::new(&mut self.piano_zoom, 0.5..=2.5).show_value(false));
         });
 
@@ -264,7 +266,7 @@ impl App {
                         Color32::from_rgb(0x1f, 0x24, 0x28)
                     }
                 } else if black {
-                    col::DARK
+                    col::dark()
                 } else {
                     Color32::from_rgb(0x2f, 0x37, 0x3c)
                 };
@@ -277,16 +279,16 @@ impl App {
                 let key_fill = if hovered_row {
                     col::ACCENT
                 } else if black {
-                    col::DARKER
+                    col::darker()
                 } else {
                     Color32::from_rgb(0xcf, 0xd5, 0xd8)
                 };
                 p.rect_filled(kr, 1.0, key_fill);
                 if self.piano_scale != Scale::Off && k % 12 == self.piano_root % 12 {
-                    p.circle_filled(pos2(kr.left() + 5.0, kr.center().y), 2.5, if hovered_row { col::DARKER } else { col::ACCENT });
+                    p.circle_filled(pos2(kr.left() + 5.0, kr.center().y), 2.5, if hovered_row { col::darker() } else { col::ACCENT });
                 }
                 if k % 12 == 0 || hovered_row {
-                    p.text(kr.right_center() - vec2(3.0, 0.0), Align2::RIGHT_CENTER, key_name(k), FontId::proportional(8.5), col::DARKER);
+                    p.text(kr.right_center() - vec2(3.0, 0.0), Align2::RIGHT_CENTER, key_name(k), FontId::proportional(8.5), col::darker());
                 }
             }
             // columns
@@ -343,9 +345,9 @@ impl App {
                 p.rect_filled(r, 2.0, fill);
                 p.rect_stroke(r, 2.0, Stroke::new(1.0_f32, if sel { Color32::WHITE } else { widgets::shade(ccol, 0.4) }), StrokeKind::Inside);
                 if n.muted {
-                    p.line_segment([pos2(r.left() + 2.0, r.center().y), pos2(r.right() - 2.0, r.center().y)], Stroke::new(1.0_f32, col::DIM));
+                    p.line_segment([pos2(r.left() + 2.0, r.center().y), pos2(r.right() - 2.0, r.center().y)], Stroke::new(1.0_f32, col::dim()));
                 } else if r.width() > 26.0 {
-                    p.text(r.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, key_name(n.key), FontId::proportional(8.5), col::DARKER);
+                    p.text(r.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, key_name(n.key), FontId::proportional(8.5), col::darker());
                 }
             }
             // playhead
@@ -633,15 +635,15 @@ impl App {
         // velocity lane, aligned with the grid (right-drag draws a linear ramp)
         let (vr, vresp) = ui.allocate_exact_size(vec2(ui.available_width(), VEL_H), Sense::click_and_drag());
         let p = ui.painter();
-        p.rect_filled(vr, 2.0, col::DARKER);
-        p.text(vr.left_top() + vec2(4.0, 3.0), Align2::LEFT_TOP, "VELOCITY", FontId::proportional(9.0), col::DIM);
+        p.rect_filled(vr, 2.0, col::darker());
+        p.text(vr.left_top() + vec2(4.0, 3.0), Align2::LEFT_TOP, "VELOCITY", FontId::proportional(9.0), col::dim());
         let gx = vr.left() + KEYB_W - hscroll;
         let clip = p.with_clip_rect(Rect::from_min_max(pos2(vr.left() + KEYB_W, vr.top()), vr.max));
         for (i, n) in self.project.patterns[pi].data[ci].notes.iter().enumerate() {
             let x = gx + n.start as f32 * tick_px;
             let h = (VEL_H - 8.0) * n.vel;
             let col_v = if n.muted {
-                col::DIM
+                col::dim()
             } else if self.note_sel.contains(i) {
                 Color32::from_rgb(0xf2, 0xc9, 0x6b)
             } else {

@@ -6,7 +6,10 @@
 mod app;
 mod edit;
 mod engine;
+mod glass;
 mod icon;
+#[allow(dead_code)] // the contrast checks are used by the tests only
+mod look;
 #[cfg(not(target_arch = "wasm32"))]
 mod midi;
 mod mixer;
@@ -29,11 +32,23 @@ fn main() -> eframe::Result<()> {
     let mut export: Option<PathBuf> = None;
     let mut icon_out: Option<(PathBuf, u32)> = None;
     let mut open: Option<PathBuf> = None;
+    let mut glass: Option<look::GlassPrefs> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--screenshot" if i + 1 < args.len() => {
                 screenshot = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--glass" if i + 1 < args.len() => {
+                glass = match args[i + 1].as_str() {
+                    "off" => Some(look::GlassPrefs { enabled: false, ..Default::default() }),
+                    n => n.parse::<f32>().ok().filter(|v| v.is_finite()).map(|amount| look::GlassPrefs { amount, follow_system: false, ..Default::default() }),
+                };
+                if glass.is_none() {
+                    eprintln!("--glass takes off or a number from 0 to 1");
+                    std::process::exit(2);
+                }
                 i += 1;
             }
             "--export-demo" if i + 1 < args.len() => {
@@ -81,7 +96,7 @@ fn main() -> eframe::Result<()> {
             .with_icon(std::sync::Arc::new(icon::icon_data())),
         ..Default::default()
     };
-    eframe::run_native("BeatCraft", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, open)))))
+    eframe::run_native("BeatCraft", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, open, glass)))))
 }
 
 /// Web build: started by trunk from index.html (canvas id "beatcraft").
@@ -95,7 +110,7 @@ fn main() {
             .and_then(|d| d.get_element_by_id("beatcraft"))
             .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
             .expect("canvas #beatcraft missing");
-        let _ = eframe::WebRunner::new().start(canvas, options, Box::new(|cc| Ok(Box::new(app::App::new(cc, None, None))))).await;
+        let _ = eframe::WebRunner::new().start(canvas, options, Box::new(|cc| Ok(Box::new(app::App::new(cc, None, None, None))))).await;
         if let Some(l) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("loading")) {
             l.remove();
         }

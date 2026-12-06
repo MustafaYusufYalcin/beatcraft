@@ -3,6 +3,8 @@
 use crate::app::{App, Focus, FILE_ACCESS};
 use crate::edit;
 use crate::engine::Cmd;
+use crate::glass;
+use crate::glass::WindowExt as _;
 use crate::model::*;
 use crate::widgets::{self, col};
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind};
@@ -18,7 +20,11 @@ impl App {
             .default_width(640.0)
             .resizable(false)
             .collapsible(true)
-            .show(ctx, |ui| self.rack_contents(ui));
+            .glass(ctx)
+            .show(ctx, |ui| {
+                glass::window_surface(ui, egui::Id::new("rack"));
+                self.rack_contents(ui)
+            });
         self.show_rack = open;
     }
 
@@ -30,13 +36,13 @@ impl App {
         let mut new_steps: Option<usize> = None;
         // header: swing + steps + graph editor
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Swing").size(11.0).color(col::DIM));
+            ui.label(RichText::new("Swing").size(11.0).color(col::dim()));
             if widgets::knob(ui, &mut self.project.swing, 0.0, 1.0, 0.0, 20.0, Color32::from_rgb(0x7a, 0xb8, 0xe8), "Swing") {
                 self.project.swing = snap_swing(self.project.swing);
                 self.mark();
             }
             ui.add_space(8.0);
-            ui.label(RichText::new("Steps").size(11.0).color(col::DIM));
+            ui.label(RichText::new("Steps").size(11.0).color(col::dim()));
             for n in [16usize, 32, 64] {
                 if widgets::flat_button(ui, &n.to_string(), steps == n, 26.0, 18.0, col::ACCENT).clicked() {
                     // Applied after the grid: the grid below is laid out for `steps` this frame.
@@ -51,7 +57,7 @@ impl App {
                 self.show_graph = !self.show_graph;
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("Drag steps to paint · Shift+drag selects · right-drag clears · right-click LED to solo").size(10.0).color(col::DIM));
+            ui.label(RichText::new("Drag steps to paint · Shift+drag selects · right-drag clears · right-click LED to solo").size(10.0).color(col::dim()));
         });
         ui.add_space(2.0);
         let step_w = if steps > 32 {
@@ -151,16 +157,16 @@ impl App {
                         if sel {
                             widgets::shade(c, 0.55)
                         } else if resp.hovered() {
-                            col::PANEL_HI
+                            col::panel_hi()
                         } else {
-                            col::STEP_A
+                            col::step_a()
                         },
                     );
                     p.rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), 2.0, c);
                     if sel {
                         p.rect_stroke(r, 3.0, Stroke::new(1.0_f32, c), StrokeKind::Inside);
                     }
-                    p.text(r.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, &ch.name, FontId::proportional(12.0), if active_audio { Color32::WHITE } else { col::DIM });
+                    p.text(r.left_center() + vec2(9.0, 0.0), Align2::LEFT_CENTER, &ch.name, FontId::proportional(12.0), if active_audio { Color32::WHITE } else { col::dim() });
                     if resp.clicked() {
                         self.selected_channel = ci;
                         self.selected_insert = self.project.channels[ci].insert;
@@ -253,7 +259,7 @@ impl App {
                     if has_notes {
                         let (r, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
                         let p = ui.painter();
-                        p.rect_filled(r, 3.0, col::DARK);
+                        p.rect_filled(r, 3.0, col::dark());
                         let d = &self.project.patterns[pi].data[ci];
                         let total = (steps as u32 * STEP_TICKS).max(1) as f32;
                         let (lo, hi) = d.notes.iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.key), b.max(n.key)));
@@ -262,7 +268,7 @@ impl App {
                             let x0 = r.left() + n.start as f32 / total * r.width();
                             let x1 = r.left() + (n.start + n.len) as f32 / total * r.width();
                             let y = r.bottom() - 4.0 - (n.key - lo) as f32 / span * (r.height() - 8.0);
-                            let nc = if n.muted { col::DIM } else { c };
+                            let nc = if n.muted { col::dim() } else { c };
                             p.rect_filled(Rect::from_min_max(pos2(x0, y - 1.5), pos2(x1.min(r.right()) - 1.0, y + 1.5)), 1.0, nc);
                         }
                         if let Some(s) = play_step {
@@ -283,12 +289,16 @@ impl App {
                                 step_cols.push((r.left(), r.right()));
                             }
                             let vel = self.project.patterns[pi].data[ci].steps[si];
-                            let base = if (si / 4) % 2 == 0 { col::STEP_A } else { col::STEP_B };
+                            let base = if (si / 4) % 2 == 0 { col::step_a() } else { col::step_b() };
                             let p = ui.painter();
                             let fill = if vel > 0.0 {
                                 widgets::shade(col::STEP_ON, 0.55 + 0.45 * vel)
                             } else if resp.hovered() {
-                                widgets::shade(base, 1.25)
+                                if col::glass() {
+                                    Color32::from_white_alpha(52)
+                                } else {
+                                    widgets::shade(base, 1.25)
+                                }
                             } else {
                                 base
                             };
@@ -377,7 +387,7 @@ impl App {
                     }
                 }
             });
-            ui.label(RichText::new(format!("{} channels · {} steps · keyboard octave {}", self.project.channels.len(), steps, self.octave)).size(10.0).color(col::DIM));
+            ui.label(RichText::new(format!("{} channels · {} steps · keyboard octave {}", self.project.channels.len(), steps, self.octave)).size(10.0).color(col::dim()));
         });
         if let Some(ci) = preview {
             self.send(Cmd::Preview { ch: ci, key: ROOT_KEY });
@@ -450,7 +460,7 @@ impl App {
                 }
             }
             let hint = if which == StepParam::Velocity { "drag to draw · right-drag turns steps off" } else { "drag to draw · right-click resets a bar" };
-            ui.label(RichText::new(hint).size(9.5).color(col::DIM));
+            ui.label(RichText::new(hint).size(9.5).color(col::dim()));
         });
         let which = self.graph_param;
         let (lo, hi, neutral) = which.range();
@@ -473,7 +483,7 @@ impl App {
         let y_of = |v: f32| bottom - (v - lo) / (hi - lo) * (bottom - top);
         let base_y = if bipolar { y_of(0.0) } else { bottom };
         let p = ui.painter();
-        p.rect_filled(gr, 3.0, col::DARKER);
+        p.rect_filled(gr, 3.0, col::darker());
         if bipolar {
             p.line_segment([pos2(gr.left(), base_y), pos2(gr.right(), base_y)], Stroke::new(1.0_f32, col::GRID_BAR));
         }
@@ -492,7 +502,7 @@ impl App {
                 let strength = if which == StepParam::Velocity { 0.65 + 0.35 * v } else { 0.85 };
                 p.rect_filled(br, 1.5, widgets::shade(c, if lit { strength } else { 0.4 }));
                 let cap = Rect::from_min_max(pos2(br.left(), y - 1.0), pos2(br.right(), y + 1.0));
-                p.rect_filled(cap, 1.0, if lit { Color32::WHITE } else { col::DIM });
+                p.rect_filled(cap, 1.0, if lit { Color32::WHITE } else { col::dim() });
             }
             if play_step == Some(si as u32) {
                 p.rect_filled(Rect::from_min_max(pos2(cl, gr.top()), pos2(cr, gr.top() + 2.0)), 0.0, col::ACCENT);
@@ -557,7 +567,8 @@ impl App {
         }
         let mut load_now = false;
         let title = format!("Channel settings · {}", self.project.channels[ci].name);
-        egui::Window::new(title).id(egui::Id::new("chset")).open(&mut open).default_pos(pos2(880.0, 140.0)).resizable(false).show(ctx, |ui| {
+        egui::Window::new(title).id(egui::Id::new("chset")).open(&mut open).default_pos(pos2(880.0, 140.0)).resizable(false).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("chset"));
             let ch = &mut self.project.channels[ci];
             let c = widgets::rgb(ch.color);
             ui.horizontal(|ui| {
@@ -586,14 +597,14 @@ impl App {
                 ui.label("Sample");
                 match &ch.sample {
                     None => {
-                        ui.label(RichText::new(if ch.kind == InstKind::Sampler { "none loaded: the channel is silent" } else { "none" }).color(col::DIM));
+                        ui.label(RichText::new(if ch.kind == InstKind::Sampler { "none loaded: the channel is silent" } else { "none" }).color(col::dim()));
                     }
                     Some(s) => {
-                        ui.label(RichText::new(s.file_name()).color(col::TEXT)).on_hover_text(&s.path);
+                        ui.label(RichText::new(s.file_name()).color(col::text())).on_hover_text(&s.path);
                         if let Some(e) = &s.error {
                             ui.label(RichText::new("not loaded").color(col::RED)).on_hover_text(e);
                         } else if let Some(a) = &s.audio {
-                            ui.label(RichText::new(format!("{:.2} s · {} Hz · {}", a.seconds(), a.rate, if a.stereo { "stereo" } else { "mono" })).size(11.0).color(col::DIM));
+                            ui.label(RichText::new(format!("{:.2} s · {} Hz · {}", a.seconds(), a.rate, if a.stereo { "stereo" } else { "mono" })).size(11.0).color(col::dim()));
                         }
                     }
                 }
@@ -630,7 +641,7 @@ impl App {
                         s.root_key = k.min(127) as u8;
                         self.dirty = true;
                     }
-                    ui.label(RichText::new("plays the file at its own pitch").size(11.0).color(col::DIM));
+                    ui.label(RichText::new("plays the file at its own pitch").size(11.0).color(col::dim()));
                 });
             }
             ui.add_space(4.0);
@@ -653,7 +664,7 @@ impl App {
                         if let Some(t) = target {
                             crate::playlist::automation_menu(&kresp, t, &mut self.auto_create);
                         }
-                        ui.label(RichText::new(label).size(10.0).color(col::DIM));
+                        ui.label(RichText::new(label).size(10.0).color(col::dim()));
                     });
                 };
                 knob(ui, "VOL", &mut ch.volume, 0.0, 1.0, CHANNEL_DEFAULT_VOLUME);
@@ -679,17 +690,17 @@ impl App {
                     if widgets::knob(ui, &mut ch.params.lfo_rate, LFO_RATE_MIN, LFO_RATE_MAX, LFO_RATE_DEFAULT, 34.0, c, "LFO rate (Hz)") {
                         self.dirty = true;
                     }
-                    ui.label(RichText::new("LFO RATE").size(10.0).color(col::DIM));
+                    ui.label(RichText::new("LFO RATE").size(10.0).color(col::dim()));
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     if widgets::knob(ui, &mut ch.params.lfo_amount, 0.0, 1.0, 0.0, 34.0, c, "LFO amount (0 = off)") {
                         self.dirty = true;
                     }
-                    ui.label(RichText::new("LFO AMT").size(10.0).color(col::DIM));
+                    ui.label(RichText::new("LFO AMT").size(10.0).color(col::dim()));
                 });
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("LFO TARGET").size(10.0).color(col::DIM));
+                    ui.label(RichText::new("LFO TARGET").size(10.0).color(col::dim()));
                     ui.horizontal(|ui| {
                         for t in LfoTarget::ALL {
                             if ui.selectable_label(ch.params.lfo_target == t, t.label()).clicked() && ch.params.lfo_target != t {
@@ -699,7 +710,7 @@ impl App {
                         }
                     });
                     let state = if ch.params.lfo_amount <= 0.0 { "off".to_string() } else { format!("{:.2} Hz, {:.0}%", ch.params.lfo_rate, ch.params.lfo_amount * 100.0) };
-                    ui.label(RichText::new(state).size(11.0).color(col::DIM));
+                    ui.label(RichText::new(state).size(11.0).color(col::dim()));
                 });
             });
             // little piano to audition
@@ -712,7 +723,7 @@ impl App {
                 let k = 48 + i as u8;
                 let black = matches!(k % 12, 1 | 3 | 6 | 8 | 10);
                 let kr = Rect::from_min_size(pos2(r.left() + i as f32 * w, r.top()), vec2(w - 1.0, r.height()));
-                p.rect_filled(kr, 2.0, if black { col::DARKER } else { Color32::from_rgb(0xd8, 0xdc, 0xde) });
+                p.rect_filled(kr, 2.0, if black { col::darker() } else { Color32::from_rgb(0xd8, 0xdc, 0xde) });
             }
             if resp.clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {

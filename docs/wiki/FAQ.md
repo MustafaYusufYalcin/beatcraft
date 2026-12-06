@@ -21,6 +21,16 @@ in one of the track's ten slots. In the app they are greyed out until you load i
 slot, or click it in the browser's Effects list). Over the CLI use `mixer.load_fx`, then `mixer.set`.
 The soft limiter only does something on Master.
 
+## The look: glass, and how to turn it off
+
+The toolbar, browser, mixer and floating windows are glass: they blur and tint what is behind them. Open
+**VIEW, Appearance…** to move the slider between **Clear** (the most see-through) and **Tinted** (nearly solid),
+to switch **Glass** off (the flat look BeatCraft had before), or to press **Reset**. The slider updates the
+whole app while you drag it. On macOS, **Follow system setting** makes BeatCraft start from the system's own glass
+slider (and from Reduce transparency); moving the slider switches that off. The setting is saved in
+`settings.json` in the projects folder (in the browser, in local storage), not in the project. To try a value
+for one run without saving it, start the app with `BeatCraft --glass off` or `BeatCraft --glass 0.3`.
+
 ## Files
 
 - **Where are my projects and WAV files?** In the `BeatCraft` folder inside your Music folder:

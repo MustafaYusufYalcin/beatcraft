@@ -39,9 +39,11 @@ in both, and the unit tests run once, through the CLI binary (see [Testing](Test
 | `src/app.rs` | The `App` state, top bar and transport, keyboard, browser panel, save, load and export, tap tempo |
 | `src/rack.rs` | The channel rack and channel settings window |
 | `src/piano.rs` | The piano roll and velocity lane |
-| `src/playlist.rs` | The playlist |
+| `src/playlist.rs` | The playlist, and the plain copy of it (`paint_backdrop`) that the glass panels blur |
 | `src/mixer.rs` | The mixer strips and the effect slots |
-| `src/widgets.rs` | Knobs, faders, meters, buttons and the colour palette |
+| `src/widgets.rs` | Knobs, faders, meters, buttons and the colour palette (`col::panel()`, `dark()`, `text()` and the others change with the glass setting) |
+| `src/look.rs` | The glass settings (`GlassPrefs`) and the recipe from the Clear to Tinted amount to the renderer's numbers (`GlassLook::at`), with the contrast checks. Pure, so its tests run through the CLI binary |
+| `src/glass.rs` | The glass renderer: two egui paint callbacks per surface, one that copies the pixels under it and blurs them on the GPU and one that draws them back (after the surface's shadow) with the brightness cap, the tint, the rim and the sheen. The frame helpers for glass windows and panels. Falls back to a flat fill if any GL step fails |
 | `src/icon.rs` | The app icon, drawn in code (not built for the browser) |
 | `build.rs` | Embeds the icon in the Windows `.exe`; does nothing elsewhere |
 | `tests/cli.rs` | Integration tests that drive the `beatcraft-cli` binary |

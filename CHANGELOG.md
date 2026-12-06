@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Glass look: the toolbar, browser, mixer and every floating window are now translucent glass that blurs and tints
+  what is behind it (bright content is toned down, dark content shows through), with the playlist and piano-roll grids staying solid. VIEW, Appearance… opens a slider
+  from Clear to Tinted (live) with a Glass on/off switch, a Reset button and, on macOS, "Follow system setting",
+  which starts from the system's own glass setting (and Reduce transparency). The settings are saved apart from
+  projects. `BeatCraft --glass off` (or a number from 0 to 1) overrides them for one run. With Glass off the app looks
+  as it did before. If the graphics driver cannot do the blur, the panels fall back to a flat tinted fill.
 - Automation curve shapes: shift-click a point in an automation clip's curve editor or an automation lane to
   cycle the segment that starts there between Line, Hold (the value jumps at the next point) and Smooth (an
   ease-in, ease-out curve). Hold points are drawn as squares and smooth ones as larger circles, and the curves

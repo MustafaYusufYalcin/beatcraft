@@ -32,6 +32,7 @@ mod backend {
     const PROJECT_EXT: &str = ".beatcraft.json";
     /// Not listed as a saved project: it does not end in `.beatcraft.json`.
     const AUTOSAVE_FILE: &str = "autosave.recovery.json";
+    const PREFS_FILE: &str = "settings.json";
 
     fn modified_ms(path: &std::path::Path) -> Option<u64> {
         let modified = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -90,6 +91,21 @@ mod backend {
     pub fn autosave_discard() {
         let _ = std::fs::remove_file(projects_dir().join(AUTOSAVE_FILE));
     }
+
+    /// The app preferences text, if any were saved. Not a project: the name does not end in
+    /// `.beatcraft.json`, so it is never listed.
+    pub fn prefs_read() -> Option<String> {
+        std::fs::read_to_string(projects_dir().join(PREFS_FILE)).ok()
+    }
+
+    /// Replaces the app preferences, through a temporary file like the autosave.
+    pub fn prefs_write(json: &str) -> Result<(), String> {
+        let dir = projects_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp = dir.join(format!("{PREFS_FILE}.tmp"));
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, dir.join(PREFS_FILE)).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -103,6 +119,7 @@ mod backend {
     const STAMP_PREFIX: &str = "beatcraft:saved-at:";
     const AUTOSAVE_KEY: &str = "beatcraft:autosave";
     const AUTOSAVE_AT_KEY: &str = "beatcraft:autosave-at";
+    const PREFS_KEY: &str = "beatcraft:settings";
 
     fn storage() -> Option<web_sys::Storage> {
         web_sys::window()?.local_storage().ok().flatten()
@@ -162,6 +179,14 @@ mod backend {
 
     pub fn autosave_write(json: &str) -> Result<(), String> {
         put(AUTOSAVE_KEY, AUTOSAVE_AT_KEY, json)
+    }
+
+    pub fn prefs_read() -> Option<String> {
+        get(PREFS_KEY)
+    }
+
+    pub fn prefs_write(json: &str) -> Result<(), String> {
+        storage().ok_or("browser storage is not available")?.set_item(PREFS_KEY, json).map_err(|_| "browser storage is full".to_string())
     }
 
     pub fn autosave_discard() {

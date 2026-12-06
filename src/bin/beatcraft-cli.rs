@@ -8,6 +8,9 @@ mod edit;
 #[allow(dead_code)]
 #[path = "../engine.rs"]
 mod engine;
+#[allow(dead_code)]
+#[path = "../look.rs"]
+mod look;
 #[path = "../midi.rs"]
 mod midi;
 #[allow(dead_code)]

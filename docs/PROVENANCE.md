@@ -23,6 +23,10 @@ These rules are ours and are explained in the wiki's [Sound Engine](wiki/Sound-E
 - the automation curve shapes (hold, and the textbook smoothstep 3t² − 2t³), the phaser (an all-pass chain), the flanger
   (a modulated delay) and the noise gate (an envelope with hysteresis and hold) are standard textbook structures; their
   numbers (frequencies, delays, rates, times) are our own choices, listed in the Sound Engine page.
+- the glass look (the blur of the pixels behind a surface, the tint, the lens-like edge and the rim light, and every
+  number in `src/look.rs`) is our own, arrived at from our own mock-ups. On macOS the app reads the user's system
+  appearance preferences (the glass slider and Reduce transparency, with `defaults read`) only to pick the amount it
+  starts from.
 - the 3-band biquad EQ uses Robert Bristow-Johnson's public-domain Audio EQ Cookbook equations (Low Shelf, Peaking, High Shelf in Direct Form II Transposed).
 - automation clips (curves joined by straight lines, read once per 64-sample block, the later clip winning) and the
   compressor's sidechain keying are explained in the Sound Engine page; their numbers are ours.

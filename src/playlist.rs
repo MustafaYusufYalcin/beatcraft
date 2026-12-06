@@ -2,6 +2,8 @@
 
 use crate::app::{App, ClipDrag, Focus, PlaylistTool};
 use crate::edit::{self, Selection, Snap};
+use crate::glass;
+use crate::glass::WindowExt as _;
 use crate::model::*;
 use crate::piano::snap_box;
 use crate::widgets::{self, col};
@@ -31,14 +33,72 @@ enum MarkerAction {
 pub const SHOWN_TRACKS: usize = 64;
 
 impl App {
+    /// With glass on: a plain copy of the playlist (lane stripes and clips, no text; repeated sideways
+    /// and downwards) over the whole window, painted before any panel so the glass panels blur it and the clips seem to continue
+    /// under them. The real playlist is drawn opaque on top.
+    pub fn paint_backdrop(&self, ctx: &egui::Context, islands: &[(Rect, egui::Margin)]) {
+        let Some((origin, tick_px)) = self.pl_geom else { return };
+        let p = ctx.layer_painter(egui::LayerId::background());
+        let screen = ctx.content_rect();
+        p.rect_filled(screen, 0.0, col::BG);
+        let first = ((screen.top() - origin.y) / TRACK_H).floor() as i64;
+        let last = ((screen.bottom() - origin.y) / TRACK_H).ceil() as i64;
+        for t in first..=last {
+            let y = origin.y + t as f32 * TRACK_H;
+            let c = if t.rem_euclid(2) == 0 { Color32::from_rgb(0x30, 0x38, 0x3d) } else { Color32::from_rgb(0x2c, 0x34, 0x39) };
+            p.rect_filled(Rect::from_min_max(pos2(screen.left(), y), pos2(screen.right(), y + TRACK_H)), 0.0, c);
+        }
+        // The song is repeated sideways (as it loops) and its used tracks downwards, so there is
+        // something to blur under every panel, not only where the arrangement happens to be.
+        let song_w = self.project.song_length_ticks().max(BAR_TICKS) as f32 * tick_px;
+        let used_tracks = self.project.clips.iter().map(|c| c.track + 1).chain(self.project.auto_clips.iter().map(|c| c.track + 1)).max().unwrap_or(1).min(SHOWN_TRACKS);
+        let (m_lo, m_hi) =
+            (((screen.top() - origin.y) / (TRACK_H * used_tracks as f32)).floor() as i64 - 1, ((screen.bottom() - origin.y) / (TRACK_H * used_tracks as f32)).ceil() as i64);
+        let (k_lo, k_hi) = (((screen.left() - origin.x) / song_w).floor() as i64 - 1, ((screen.right() - origin.x) / song_w).ceil() as i64);
+        let block = |track: usize, start: u32, len: u32, c: Color32, muted: bool| {
+            for m in m_lo..=m_hi {
+                let y = origin.y + (track as i64 + m * used_tracks as i64) as f32 * TRACK_H + 1.0;
+                for k in k_lo..=k_hi {
+                    let x = origin.x + k as f32 * song_w + start as f32 * tick_px;
+                    let r = Rect::from_min_size(pos2(x, y), vec2((len as f32 * tick_px - 1.0).max(4.0), TRACK_H - 3.0));
+                    if r.intersects(screen) {
+                        p.rect_filled(r, 3.0, widgets::shade(c, if muted { 0.4 } else { 0.85 }));
+                        p.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 13.0)), 3.0, widgets::shade(c, if muted { 0.55 } else { 1.0 }));
+                    }
+                }
+            }
+        };
+        for c in self.project.clips.iter().filter(|c| c.track < SHOWN_TRACKS) {
+            if let Some(pat) = self.project.patterns.get(c.pattern) {
+                block(c.track, c.start, c.len, if c.muted { Color32::from_rgb(0x80, 0x8d, 0x94) } else { widgets::rgb(pat.color) }, c.muted);
+            }
+        }
+        for c in self.project.auto_clips.iter().filter(|c| c.track < SHOWN_TRACKS) {
+            block(c.track, c.start, c.len, if c.muted { Color32::from_rgb(0x80, 0x8d, 0x94) } else { AUTO_COLOR }, c.muted);
+        }
+        // the gaps around the islands show the plain window colour, not the repeated song
+        for (r, gap) in islands {
+            let g = |v: i8| f32::from(v);
+            let outer = Rect::from_min_max(r.min - vec2(g(gap.left), g(gap.top)), r.max + vec2(g(gap.right), g(gap.bottom)));
+            for strip in [
+                Rect::from_min_max(outer.min, pos2(outer.max.x, r.min.y)),
+                Rect::from_min_max(pos2(outer.min.x, r.max.y), outer.max),
+                Rect::from_min_max(pos2(outer.min.x, r.min.y), pos2(r.min.x, r.max.y)),
+                Rect::from_min_max(pos2(r.max.x, r.min.y), pos2(outer.max.x, r.max.y)),
+            ] {
+                p.rect_filled(strip, 0.0, col::BG);
+            }
+        }
+    }
+
     pub fn playlist(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(col::BG)).show(ctx, |ui| {
             // toolbar
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-            ui.painter().rect_filled(bar, 0.0, col::DARK);
+            ui.painter().rect_filled(bar, 0.0, col::dark());
             let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(6.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
             tb.spacing_mut().item_spacing.x = 4.0;
-            tb.label(RichText::new("PLAYLIST").color(col::TEXT).strong());
+            tb.label(RichText::new("PLAYLIST").color(col::text()).strong());
             tb.add_space(4.0);
             for (tool, label, tip) in [
                 (PlaylistTool::Draw, "Draw", "Place, move and resize clips (Alt bypasses snap)"),
@@ -57,10 +117,10 @@ impl App {
             tb.painter().rect_filled(sw, 2.0, pc);
             tb.label(RichText::new(&self.project.patterns[self.current_pattern].name).size(11.0).color(pc));
             tb.add_space(6.0);
-            tb.label(RichText::new("Snap").size(10.5).color(col::DIM));
+            tb.label(RichText::new("Snap").size(10.5).color(col::dim()));
             snap_box(&mut tb, "pl_snap", &mut self.playlist_snap);
             tb.add_space(6.0);
-            tb.label(RichText::new("Zoom").size(10.5).color(col::DIM));
+            tb.label(RichText::new("Zoom").size(10.5).color(col::dim()));
             tb.add(egui::Slider::new(&mut self.bar_px, 24.0..=160.0).show_value(false));
             tb.add_space(6.0);
             let auto_col = AUTO_COL;
@@ -104,7 +164,7 @@ impl App {
                     format!("{} clips · {} bars · right-click ruler: marker · right-drag: loop", self.project.clips.len(), self.project.song_length_ticks() / BAR_TICKS,),
                 )
                 .size(10.5)
-                .color(col::DIM),
+                .color(col::dim()),
             );
 
             let bar_ticks = BAR_TICKS as f32;
@@ -129,15 +189,16 @@ impl App {
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
                 let p = ui.painter().clone();
                 let grid = Rect::from_min_max(pos2(rect.left() + HEADER_W, rect.top() + RULER_H), rect.max);
+                self.pl_geom = Some((grid.min, tick_px));
 
                 // corner header
                 let corner = Rect::from_min_max(rect.min, pos2(grid.left(), grid.top()));
-                p.rect_filled(corner, 0.0, col::DARKER);
-                p.text(corner.center(), Align2::CENTER_CENTER, "TRACKS", FontId::proportional(9.5), col::DIM);
+                p.rect_filled(corner, 0.0, col::darker());
+                p.text(corner.center(), Align2::CENTER_CENTER, "TRACKS", FontId::proportional(9.5), col::dim());
 
                 // ruler
                 let ruler = Rect::from_min_max(pos2(grid.left(), rect.top()), pos2(rect.right(), rect.top() + RULER_H));
-                p.rect_filled(ruler, 0.0, col::DARK);
+                p.rect_filled(ruler, 0.0, col::dark());
                 if let Some((ls, le)) = self.project.loop_range {
                     let x0 = grid.left() + ls as f32 * tick_px;
                     let x1 = grid.left() + le as f32 * tick_px;
@@ -146,9 +207,9 @@ impl App {
                 }
                 for b in 0..bars {
                     let x = grid.left() + b as f32 * self.bar_px;
-                    p.line_segment([pos2(x, ruler.top() + 8.0), pos2(x, ruler.bottom())], Stroke::new(1.0_f32, col::DIM));
+                    p.line_segment([pos2(x, ruler.top() + 8.0), pos2(x, ruler.bottom())], Stroke::new(1.0_f32, col::dim()));
                     if self.bar_px >= 30.0 || b % 2 == 0 {
-                        p.text(pos2(x + 3.0, ruler.top() + 3.0), Align2::LEFT_TOP, (b + 1).to_string(), FontId::proportional(10.0), col::TEXT);
+                        p.text(pos2(x + 3.0, ruler.top() + 3.0), Align2::LEFT_TOP, (b + 1).to_string(), FontId::proportional(10.0), col::text());
                     }
                 }
                 // song end marker
@@ -161,7 +222,7 @@ impl App {
                 // a marker can be dropped anywhere the playlist is drawn (the drawn width grows with it)
                 let last_bar = (bars as u32).min(MAX_SONG_BARS) - 1;
                 let marker_bar_at = |x: f32| (((x - grid.left()) / self.bar_px).round().max(0.0) as u32).min(last_bar);
-                let galleys: Vec<_> = self.project.markers.iter().map(|m| p.layout_no_wrap(m.name.clone(), FontId::proportional(10.0), col::DARKER)).collect();
+                let galleys: Vec<_> = self.project.markers.iter().map(|m| p.layout_no_wrap(m.name.clone(), FontId::proportional(10.0), col::darker())).collect();
                 let marker_xs: Vec<f32> = (0..self.project.markers.len())
                     .map(|i| {
                         let bar_at = match self.marker_drag {
@@ -181,7 +242,7 @@ impl App {
                         continue; // the rename field is drawn below
                     }
                     p.rect_filled(flag, egui::CornerRadius { nw: 0, ne: 3, sw: 0, se: 3 }, MARKER_COL);
-                    p.galley(pos2(flag.left() + 4.0, flag.center().y - galley.size().y / 2.0), galley, col::DARKER);
+                    p.galley(pos2(flag.left() + 4.0, flag.center().y - galley.size().y / 2.0), galley, col::darker());
                     let mresp = ui.interact(flag, ui.id().with(("pl_marker", i)), Sense::click_and_drag());
                     if mresp.double_clicked() {
                         marker_action = Some(MarkerAction::Rename(i));
@@ -296,11 +357,11 @@ impl App {
                             p.line_segment([pos2(x, y), pos2(x, y + TRACK_H)], Stroke::new(1.0_f32, c));
                         }
                     }
-                    p.line_segment([pos2(grid.left(), y + TRACK_H), pos2(grid.right(), y + TRACK_H)], Stroke::new(1.0_f32, col::DARKER));
+                    p.line_segment([pos2(grid.left(), y + TRACK_H), pos2(grid.right(), y + TRACK_H)], Stroke::new(1.0_f32, col::darker()));
 
                     // track header
                     let hr = Rect::from_min_size(pos2(rect.left(), y), vec2(HEADER_W - 2.0, TRACK_H - 1.0));
-                    p.rect_filled(hr, 0.0, if audible { col::PANEL } else { col::DARK });
+                    p.rect_filled(hr, 0.0, if audible { col::panel() } else { col::dark() });
                     let bar_col = if soloed {
                         col::ACCENT
                     } else if audible {
@@ -330,7 +391,7 @@ impl App {
                             Align2::LEFT_CENTER,
                             &self.project.track_names[t],
                             FontId::proportional(11.5),
-                            if audible { col::TEXT } else { col::DIM },
+                            if audible { col::text() } else { col::dim() },
                         );
                         let nresp = ui.interact(name_r, ui.id().with(("pl_tname", t)), Sense::click());
                         if nresp.double_clicked() {
@@ -343,7 +404,7 @@ impl App {
                     let led_r = Rect::from_center_size(pos2(hr.right() - 12.0, hr.center().y), vec2(14.0, 14.0));
                     let lresp = ui.interact(led_r, ui.id().with(("pl_tled", t)), Sense::click());
                     let led_col = if soloed { col::ACCENT } else { col::GREEN };
-                    p.circle_filled(led_r.center(), 5.5, col::DARKER);
+                    p.circle_filled(led_r.center(), 5.5, col::darker());
                     p.circle_filled(led_r.center(), 4.0, if audible { led_col } else { widgets::shade(led_col, 0.25) });
                     if lresp.clicked() {
                         if let Some(m) = self.project.track_mutes.get_mut(t) {
@@ -389,16 +450,16 @@ impl App {
                     }
                     let Some(pat) = self.project.patterns.get(c.pattern) else { continue };
                     let r = clip_rect(c);
-                    let pc = if c.muted { col::DIM } else { widgets::rgb(pat.color) };
+                    let pc = if c.muted { col::dim() } else { widgets::rgb(pat.color) };
                     let selected = self.clip_sel.contains(i) || matches!(self.clip_drag, Some(ClipDrag::Resize { idx }) if idx == i);
                     p.rect_filled(r, 3.0, widgets::shade(pc, if c.muted { 0.35 } else { 0.42 }));
                     let title = Rect::from_min_size(r.min, vec2(r.width(), 13.0));
                     p.rect_filled(title, 3.0, widgets::shade(pc, if c.muted { 0.5 } else { 0.8 }));
                     p.rect_stroke(r, 3.0, Stroke::new(1.0_f32, if selected { Color32::WHITE } else { widgets::shade(pc, 0.95) }), StrokeKind::Inside);
                     let clip_p = p.with_clip_rect(r.shrink(1.0));
-                    clip_p.text(title.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &pat.name, FontId::proportional(10.0), col::DARKER);
+                    clip_p.text(title.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &pat.name, FontId::proportional(10.0), col::darker());
                     if c.muted {
-                        clip_p.line_segment([pos2(title.left() + 2.0, title.center().y), pos2(title.right() - 2.0, title.center().y)], Stroke::new(1.0_f32, col::DARKER));
+                        clip_p.line_segment([pos2(title.left() + 2.0, title.center().y), pos2(title.right() - 2.0, title.center().y)], Stroke::new(1.0_f32, col::darker()));
                     }
                     // mini preview respecting clip.offset
                     let body = Rect::from_min_max(pos2(r.left() + 2.0, title.bottom() + 2.0), pos2(r.right() - 2.0, r.bottom() - 2.0));
@@ -447,7 +508,7 @@ impl App {
                         let mc = mr.center();
                         clip_p.add(egui::Shape::convex_polygon(
                             vec![pos2(mc.x - 3.5, mc.y - 2.0), pos2(mc.x + 3.5, mc.y - 2.0), pos2(mc.x, mc.y + 2.5)],
-                            col::DARKER,
+                            col::darker(),
                             Stroke::NONE,
                         ));
                         let mresp = ui.interact(mr, ui.id().with(("clip_menu", i)), Sense::click());
@@ -481,18 +542,18 @@ impl App {
                         continue;
                     }
                     let r = span_rect(c.track, c.start, c.len);
-                    let ac = if c.muted { col::DIM } else { AUTO_COLOR };
+                    let ac = if c.muted { col::dim() } else { AUTO_COLOR };
                     let open = self.auto_edit == Some(i);
                     p.rect_filled(r, 3.0, widgets::shade(ac, if c.muted { 0.25 } else { 0.3 }));
                     let title = Rect::from_min_size(r.min, vec2(r.width(), 13.0));
                     p.rect_filled(title, 3.0, widgets::shade(ac, if c.muted { 0.45 } else { 0.75 }));
                     p.rect_stroke(r, 3.0, Stroke::new(1.0_f32, if open { Color32::WHITE } else { ac }), StrokeKind::Inside);
                     let clip_p = p.with_clip_rect(r.shrink(1.0));
-                    clip_p.text(title.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, c.target.label(&self.project), FontId::proportional(10.0), col::DARKER);
+                    clip_p.text(title.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, c.target.label(&self.project), FontId::proportional(10.0), col::darker());
                     let body = Rect::from_min_max(pos2(r.left() + 1.0, title.bottom() + 2.0), pos2(r.right() - 1.0, r.bottom() - 3.0));
                     let y_of = |v: f32| body.bottom() - v * body.height();
                     let line = curve_line(&c.points, r.left(), r.right(), |t| r.left() + t as f32 * tick_px, y_of);
-                    clip_p.add(egui::Shape::line(line, Stroke::new(1.5_f32, if c.muted { col::DIM } else { Color32::WHITE })));
+                    clip_p.add(egui::Shape::line(line, Stroke::new(1.5_f32, if c.muted { col::dim() } else { Color32::WHITE })));
                 }
 
                 // playhead
@@ -827,12 +888,12 @@ impl App {
         let total_w = ui.available_width();
         let (outer, _) = ui.allocate_exact_size(vec2(total_w, 98.0), Sense::hover());
         let p = ui.painter().clone();
-        p.rect_filled(outer, 0.0, col::DARKER);
+        p.rect_filled(outer, 0.0, col::darker());
         p.line_segment([outer.left_top(), outer.right_top()], Stroke::new(1.0_f32, col::ACCENT));
 
         // Left header for lane selector / add / mute / remove
         let hdr = Rect::from_min_size(outer.min, vec2(HEADER_W - 2.0, outer.height()));
-        p.rect_filled(hdr, 0.0, col::PANEL);
+        p.rect_filled(hdr, 0.0, col::panel());
         let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(hdr.shrink(4.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         hui.horizontal(|ui| {
             ui.label(RichText::new("AUTOMATION").size(9.5).color(Color32::from_rgb(0xb0, 0x8a, 0xe0)).strong());
@@ -890,14 +951,14 @@ impl App {
         });
 
         if self.project.automations.is_empty() {
-            hui.label(RichText::new("Click + to add").size(9.5).color(col::DIM));
+            hui.label(RichText::new("Click + to add").size(9.5).color(col::dim()));
             let canvas = Rect::from_min_max(pos2(outer.left() + HEADER_W, outer.top()), outer.max);
             p.text(
                 canvas.center(),
                 Align2::CENTER_CENTER,
                 "No automation lanes yet — click + to add a volume, filter, delay or reverb curve",
                 FontId::proportional(11.0),
-                col::DIM,
+                col::dim(),
             );
             return;
         }
@@ -918,7 +979,7 @@ impl App {
                 self.project.automations[li].muted = !muted;
                 self.mark();
             }
-            ui.label(RichText::new(if muted { "Muted" } else { "Active" }).size(9.5).color(col::DIM));
+            ui.label(RichText::new(if muted { "Muted" } else { "Active" }).size(9.5).color(col::dim()));
             if widgets::flat_button(ui, "×", false, 18.0, 16.0, col::RED).on_hover_text("Delete lane").clicked() {
                 del_lane = true;
             }
@@ -943,7 +1004,7 @@ impl App {
         }
         cp.line_segment([pos2(canvas.left(), canvas.center().y), pos2(canvas.right(), canvas.center().y)], Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x30, 0x36)));
 
-        let lane_col = if self.project.automations[li].muted { col::DIM } else { widgets::rgb(self.project.automations[li].color) };
+        let lane_col = if self.project.automations[li].muted { col::dim() } else { widgets::rgb(self.project.automations[li].color) };
         let tick_to_x = |t: u32| canvas.left() - hscroll + t as f32 * tick_px;
         let val_to_y = |v: f32| canvas.bottom() - 6.0 - v.clamp(0.0, 1.0) * (canvas.height() - 12.0);
         let x_to_tick = |x: f32| (((x - canvas.left() + hscroll) / tick_px).max(0.0) as u32).min(MAX_TICKS);
@@ -1185,14 +1246,17 @@ impl App {
         let mut remove = false;
         let tlabel = target.label(&self.project);
         let title = format!("Automation clip · {tlabel}");
-        egui::Window::new(title).id(egui::Id::new("auto_clip_editor")).open(&mut open).default_pos(pos2(360.0, 220.0)).resizable(false).show(ctx, |ui| {
+        egui::Window::new(title).id(egui::Id::new("auto_clip_editor")).open(&mut open).default_pos(pos2(360.0, 220.0)).resizable(false).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("auto_clip_editor"));
             let (track, start, len, muted) = {
                 let c = &self.project.auto_clips[ci];
                 (c.track, c.start, c.len, c.muted)
             };
             ui.horizontal(|ui| {
                 let bar = f64::from(BAR_TICKS);
-                ui.label(RichText::new(format!("{} · bar {} · {} bars", self.project.track_names[track], start / BAR_TICKS + 1, f64::from(len) / bar)).size(11.0).color(col::DIM));
+                ui.label(
+                    RichText::new(format!("{} · bar {} · {} bars", self.project.track_names[track], start / BAR_TICKS + 1, f64::from(len) / bar)).size(11.0).color(col::dim()),
+                );
                 if widgets::flat_button(ui, if muted { "Unmute" } else { "Mute" }, muted, 54.0, 18.0, col::RED).on_hover_text("A muted clip leaves its target alone").clicked() {
                     self.project.auto_clips[ci].muted = !muted;
                     self.mark();
@@ -1203,7 +1267,7 @@ impl App {
             });
             let (rect, resp) = ui.allocate_exact_size(vec2(460.0, 170.0), Sense::click_and_drag());
             let p = ui.painter_at(rect);
-            p.rect_filled(rect, 3.0, col::DARKER);
+            p.rect_filled(rect, 3.0, col::darker());
             let inner = rect.shrink2(vec2(8.0, 8.0));
             let tick_px = inner.width() / len.max(1) as f32;
             // beat lines, bar lines brighter
@@ -1223,7 +1287,7 @@ impl App {
             // the target's own value, for reference
             let own = target.current_unit(&self.project);
             p.line_segment([pos2(inner.left(), y_of(own)), pos2(inner.right(), y_of(own))], Stroke::new(1.0_f32, widgets::shade(col::ACCENT, 0.5)));
-            let ac = if muted { col::DIM } else { AUTO_COLOR };
+            let ac = if muted { col::dim() } else { AUTO_COLOR };
             let pts: Vec<egui::Pos2> = self.project.auto_clips[ci].points.iter().map(|pt| pos2(x_of(pt.tick), y_of(pt.value))).collect();
             p.add(egui::Shape::line(curve_line(&self.project.auto_clips[ci].points, inner.left(), inner.right(), x_of, y_of), Stroke::new(2.0_f32, ac)));
             for (k, (pt, src)) in pts.iter().zip(&self.project.auto_clips[ci].points).enumerate() {
@@ -1244,7 +1308,7 @@ impl App {
                 if let Some(pt) = hovered.filter(|pt| !pt.shape.is_linear()) {
                     text = format!("{text} · {}", pt.shape.label());
                 }
-                p.text(rect.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, text, FontId::proportional(10.5), col::TEXT);
+                p.text(rect.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, text, FontId::proportional(10.5), col::text());
             }
             let shift = ui.input(|i| i.modifiers.shift);
             if let Some(pos) = resp.interact_pointer_pos() {
@@ -1293,7 +1357,7 @@ impl App {
             if resp.drag_stopped() {
                 self.auto_point_drag = None;
             }
-            ui.label(RichText::new("Click: add point · Drag: move · Right-click: delete · Shift+click: line / hold / smooth · Alt: no snap").size(10.0).color(col::DIM));
+            ui.label(RichText::new("Click: add point · Drag: move · Right-click: delete · Shift+click: line / hold / smooth · Alt: no snap").size(10.0).color(col::dim()));
         });
         if remove {
             self.project.auto_clips.remove(ci);

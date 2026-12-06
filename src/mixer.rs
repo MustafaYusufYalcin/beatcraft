@@ -2,6 +2,7 @@
 //! and an interactive 3-band biquad EQ curve for the selected track.
 
 use crate::app::App;
+use crate::glass;
 use crate::model::*;
 use crate::synth::{eq3_response_db, EQ_HIGH_HZ, EQ_LOW_HZ, EQ_MID_HZ};
 use crate::widgets::{self, col};
@@ -11,12 +12,14 @@ const STRIP_W: f32 = 50.0;
 
 impl App {
     pub fn mixer_panel(&mut self, ctx: &egui::Context) {
+        let gap = egui::Margin { left: 4, right: 8, top: 4, bottom: 8 };
         egui::TopBottomPanel::bottom("mixer")
             .resizable(true)
             .default_height(306.0)
             .min_height(240.0)
-            .frame(egui::Frame::new().fill(col::PANEL).inner_margin(egui::Margin::same(0)))
+            .frame(glass::panel_frame(ctx, col::panel(), egui::Margin::same(0), gap))
             .show(ctx, |ui| {
+                glass::panel_surface(ui, egui::Margin::same(0), gap, f32::from(glass::ISLAND_RADIUS), true);
                 widgets::panel_header(ui, &format!("  MIXER  ·  Master + {MIXER_INSERTS} inserts  ·  selected: {}", self.project.mixer[self.selected_insert].name));
                 ui.horizontal_top(|ui| {
                     let fx_w = 324.0;
@@ -53,11 +56,11 @@ impl App {
             rect,
             3.0,
             if sel {
-                col::PANEL_HI
+                col::panel_hi()
             } else if master {
                 Color32::from_rgb(0x3b, 0x45, 0x4c)
             } else {
-                col::DARK
+                col::dark()
             },
         );
         if sel {
@@ -76,14 +79,14 @@ impl App {
         } else {
             i.to_string()
         };
-        p.text(pos2(rect.center().x, rect.top() + 8.0), Align2::CENTER_CENTER, label, FontId::monospace(10.0), col::DIM);
+        p.text(pos2(rect.center().x, rect.top() + 8.0), Align2::CENTER_CENTER, label, FontId::monospace(10.0), col::dim());
         let name_r = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 15.0), vec2(rect.width() - 4.0, 14.0));
         p.with_clip_rect(name_r).text(
             name_r.center(),
             Align2::CENTER_CENTER,
             &ins.name,
             FontId::proportional(10.0),
-            if routed.is_empty() && !master { col::DIM } else { col::TEXT },
+            if routed.is_empty() && !master { col::dim() } else { col::text() },
         );
         // routing colours
         for (k, c) in routed.iter().take(4).enumerate() {
@@ -119,10 +122,10 @@ impl App {
         let mresp = ui.interact(mbr, ui.id().with(("mute", i)), Sense::click());
         let sresp = ui.interact(sbr, ui.id().with(("solo", i)), Sense::click());
         let audible = !ins.mute && (master || !any_solo || ins.solo);
-        p.rect_filled(mbr, 2.0, if audible { widgets::shade(col::GREEN, 0.6) } else { col::DARKER });
-        p.text(mbr.center(), Align2::CENTER_CENTER, "ON", FontId::proportional(9.0), if audible { Color32::WHITE } else { col::DIM });
-        p.rect_filled(sbr, 2.0, if ins.solo { widgets::shade(col::ACCENT, 0.7) } else { col::DARKER });
-        p.text(sbr.center(), Align2::CENTER_CENTER, "S", FontId::proportional(9.0), if ins.solo { Color32::WHITE } else { col::DIM });
+        p.rect_filled(mbr, 2.0, if audible { widgets::shade(col::GREEN, 0.6) } else { col::darker() });
+        p.text(mbr.center(), Align2::CENTER_CENTER, "ON", FontId::proportional(9.0), if audible { Color32::WHITE } else { col::dim() });
+        p.rect_filled(sbr, 2.0, if ins.solo { widgets::shade(col::ACCENT, 0.7) } else { col::darker() });
+        p.text(sbr.center(), Align2::CENTER_CENTER, "S", FontId::proportional(9.0), if ins.solo { Color32::WHITE } else { col::dim() });
         let mresp = mresp.on_hover_text("Click: mute / unmute · Right-click: solo");
         if mresp.clicked() {
             ins.mute = !ins.mute;
@@ -172,9 +175,9 @@ impl App {
                 }
                 let db = fader_db(ins.volume);
                 let db_txt = if db.is_finite() { format!("{db:+.1}dB") } else { "-inf".into() };
-                ui.label(RichText::new(db_txt).size(9.5).monospace().color(col::DIM));
+                ui.label(RichText::new(db_txt).size(9.5).monospace().color(col::dim()));
                 ui.add_space(4.0);
-                ui.label(RichText::new("SEP").size(8.5).color(col::DIM));
+                ui.label(RichText::new("SEP").size(8.5).color(col::dim()));
                 if widgets::knob(ui, &mut ins.stereo_sep, -1.0, 1.0, 0.0, 18.0, Color32::from_rgb(0x88, 0xb8, 0xe8), "Stereo separation (-100% mono / +100% wide)") {
                     self.dirty = true;
                 }
@@ -187,7 +190,7 @@ impl App {
             if is_insert {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new("OUT").size(8.5).color(col::DIM));
+                    ui.label(RichText::new("OUT").size(8.5).color(col::dim()));
                     let out_txt = if ins.route_to == 0 { "Master".to_string() } else { format!("Ins {}", ins.route_to) };
                     egui::ComboBox::from_id_salt(("route_out", i)).width(66.0).selected_text(RichText::new(out_txt).size(10.0)).show_ui(ui, |ui| {
                         if ui.selectable_label(ins.route_to == 0, "Master").clicked() {
@@ -201,7 +204,7 @@ impl App {
                             }
                         }
                     });
-                    ui.label(RichText::new("SEND").size(8.5).color(col::DIM));
+                    ui.label(RichText::new("SEND").size(8.5).color(col::dim()));
                     let send_txt = ins.send_to.map(|s| format!("Ins {s}")).unwrap_or_else(|| "None".into());
                     egui::ComboBox::from_id_salt(("send_out", i)).width(62.0).selected_text(RichText::new(send_txt).size(10.0)).show_ui(ui, |ui| {
                         if ui.selectable_label(ins.send_to.is_none(), "None").clicked() {
@@ -234,7 +237,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let cur = ins.slots[s];
                         let enabled = ins.slot_enabled[s];
-                        ui.label(RichText::new(format!("{:>2}", s + 1)).size(9.5).monospace().color(col::DIM));
+                        ui.label(RichText::new(format!("{:>2}", s + 1)).size(9.5).monospace().color(col::dim()));
                         let led_on = cur.is_some() && enabled;
                         if widgets::led(ui, led_on, col::GREEN, 12.0).on_hover_text(if cur.is_some() { "Enable / bypass slot" } else { "Empty slot" }).clicked() && cur.is_some() {
                             ins.slot_enabled[s] = !ins.slot_enabled[s];
@@ -242,7 +245,7 @@ impl App {
                         }
                         egui::ComboBox::from_id_salt(("slot", i, s))
                             .width(196.0)
-                            .selected_text(RichText::new(cur.map(|f| f.label()).unwrap_or("(empty)")).size(11.0).color(if led_on { col::TEXT } else { col::DIM }))
+                            .selected_text(RichText::new(cur.map(|f| f.label()).unwrap_or("(empty)")).size(11.0).color(if led_on { col::text() } else { col::dim() }))
                             .show_ui(ui, |ui| {
                                 if ui.selectable_label(cur.is_none(), "(empty)").clicked() {
                                     ins.slots[s] = None;
@@ -257,7 +260,7 @@ impl App {
                                 }
                             });
                         ui.add_enabled_ui(cur.is_some(), |ui| {
-                            if widgets::knob(ui, &mut ins.slot_mix[s], 0.0, 1.0, 1.0, 16.0, if led_on { col::ACCENT } else { col::DIM }, "Slot wet/dry mix") {
+                            if widgets::knob(ui, &mut ins.slot_mix[s], 0.0, 1.0, 1.0, 16.0, if led_on { col::ACCENT } else { col::dim() }, "Slot wet/dry mix") {
                                 self.dirty = true;
                             }
                         });
@@ -325,11 +328,11 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.add_enabled_ui(on, |ui| {
-                            if widgets::knob(ui, v, lo, hi, def, 24.0, if on { c } else { col::DIM }, &tip) {
+                            if widgets::knob(ui, v, lo, hi, def, 24.0, if on { c } else { col::dim() }, &tip) {
                                 self.dirty = true;
                             }
                         });
-                        ui.label(RichText::new(label).size(8.5).color(if on { col::TEXT } else { col::DIM }));
+                        ui.label(RichText::new(label).size(8.5).color(if on { col::text() } else { col::dim() }));
                     });
                 }
             });
@@ -348,12 +351,12 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.add_enabled_ui(hcmp, |ui| {
-                            let c = if hcmp { col::ACCENT } else { col::DIM };
+                            let c = if hcmp { col::ACCENT } else { col::dim() };
                             if widgets::knob(ui, v, lo, hi, def, 16.0, c, &format!("{tip} (drag, double-click resets)")) {
                                 self.dirty = true;
                             }
                         });
-                        ui.label(RichText::new(label).size(8.0).color(if hcmp { col::TEXT } else { col::DIM }));
+                        ui.label(RichText::new(label).size(8.0).color(if hcmp { col::text() } else { col::dim() }));
                     });
                 }
                 // Sidechain: which insert's output drives the compressor (inserts 1..=125 only)
@@ -379,7 +382,7 @@ impl App {
                                 })
                                 .response
                                 .on_hover_text("Compressor sidechain: another insert whose level drives this compressor");
-                            ui.label(RichText::new("SC").size(8.0).color(if hcmp { col::TEXT } else { col::DIM }));
+                            ui.label(RichText::new("SC").size(8.0).color(if hcmp { col::text() } else { col::dim() }));
                         });
                     });
                 }
@@ -421,7 +424,7 @@ fn eq_curve_widget(ui: &mut egui::Ui, lo: &mut f32, mid: &mut f32, hi: &mut f32)
     p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, col::ACCENT)));
 
     // Labels
-    p.text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, "3-BAND EQ", FontId::proportional(8.0), col::DIM);
+    p.text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, "3-BAND EQ", FontId::proportional(8.0), col::dim());
     p.text(r.right_top() + vec2(-4.0, 2.0), Align2::RIGHT_TOP, format!("{:+.1} / {:+.1} / {:+.1} dB", *lo, *mid, *hi), FontId::monospace(8.0), col::LCD_TEXT);
 
     // Three directly draggable band handles (LO 120 Hz, MID 1 kHz, HI 5.5 kHz)

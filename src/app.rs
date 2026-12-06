@@ -2,6 +2,9 @@
 
 use crate::edit::{self, FollowView, History, Selection, Snap};
 use crate::engine::{self, Cmd, SharedRef};
+use crate::glass;
+use crate::glass::WindowExt as _;
+use crate::look::{GlassLook, GlassPrefs};
 use crate::model::*;
 use crate::store;
 use crate::widgets::{self, col};
@@ -252,6 +255,18 @@ pub struct App {
     pub held_keys: Vec<(Key, u8)>,
     pub octave: i32,
     tap_times: Vec<f64>,
+    /// The appearance settings. With `--glass` or `--screenshot` they are for this run only.
+    pub glass: GlassPrefs,
+    glass_forced: bool,
+    glass_saved: GlassPrefs,
+    glass_gl: std::sync::Arc<std::sync::Mutex<glass::GlassGl>>,
+    glass_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    glass_failed_seen: bool,
+    style_glass: Option<bool>,
+    show_appearance: bool,
+    /// Where the playlist grid was drawn last frame (the top-left of track 0 at tick 0, after
+    /// scrolling) and its tick width, so the glass backdrop can continue it under the panels.
+    pub pl_geom: Option<(egui::Pos2, f32)>,
     // screenshot
     frame: u64,
     screenshot: Option<PathBuf>,
@@ -260,8 +275,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open: Option<PathBuf>) -> Self {
-        setup_style(&cc.egui_ctx);
+    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open: Option<PathBuf>, glass_arg: Option<GlassPrefs>) -> Self {
+        let (glass_prefs, glass_forced) = load_glass_prefs(glass_arg, screenshot.is_some());
+        col::set_glass(glass_prefs.enabled);
+        setup_style(&cc.egui_ctx, glass_prefs.enabled);
         let project = Project::demo();
         let shared = std::sync::Arc::new(std::sync::Mutex::new(engine::Shared::new(project.clone())));
         let audio = engine::start_audio(shared.clone(), screenshot.is_none());
@@ -358,6 +375,15 @@ impl App {
             held_keys: Vec::new(),
             octave: 5,
             tap_times: Vec::new(),
+            glass: glass_prefs,
+            glass_forced,
+            glass_saved: glass_prefs,
+            glass_gl: Default::default(),
+            glass_failed: Default::default(),
+            glass_failed_seen: false,
+            style_glass: Some(glass_prefs.enabled),
+            show_appearance: false,
+            pl_geom: None,
             frame: 0,
             shot_requested: false,
             first_frame: true,
@@ -770,17 +796,21 @@ impl App {
     fn recovery_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut choice = None;
-        egui::Window::new("Recover autosaved project?").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            ui.label("BeatCraft found work that was autosaved after your last save.");
-            ui.horizontal(|ui| {
-                if ui.button("Recover").clicked() {
-                    choice = Some(true);
-                }
-                if ui.button("Discard").clicked() {
-                    choice = Some(false);
-                }
-            });
-        });
+        egui::Window::new("Recover autosaved project?").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).glass(ctx).show(
+            ctx,
+            |ui| {
+                glass::window_surface(ui, egui::Id::new("Recover autosaved project?"));
+                ui.label("BeatCraft found work that was autosaved after your last save.");
+                ui.horizontal(|ui| {
+                    if ui.button("Recover").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Discard").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            },
+        );
         match choice {
             Some(true) => {
                 if let Some(p) = self.pending_recovery.take() {
@@ -804,7 +834,8 @@ impl App {
     /// never saved. Save writes the project first, Discard goes on without saving, Cancel keeps it.
     fn switch_window(&mut self, ctx: &egui::Context) {
         let mut choice = None;
-        egui::Window::new("Unsaved changes").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Window::new("Unsaved changes").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("Unsaved changes"));
             ui.label("This project has changes that are not saved yet.");
             ui.horizontal(|ui| {
                 if ui.button("Save").clicked() {
@@ -974,7 +1005,8 @@ impl App {
         let mut open = self.show_export;
         let mut go = false;
         let has_loop = self.project.loop_range.is_some();
-        egui::Window::new("Export song to WAV").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Export song to WAV").open(&mut open).collapsible(false).resizable(false).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("Export song to WAV"));
             ui.label("Range");
             ui.radio_value(&mut self.export_pick.loop_only, false, "Whole song");
             ui.add_enabled_ui(has_loop, |ui| {
@@ -1033,11 +1065,12 @@ impl App {
         let mut open = self.midi.show_export;
         let mut go = false;
         let pattern_name = self.project.patterns.get(self.current_pattern).map(|p| p.name.clone()).unwrap_or_default();
-        egui::Window::new("Export MIDI").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Export MIDI").open(&mut open).collapsible(false).resizable(false).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("Export MIDI"));
             ui.label("What to write");
             ui.radio_value(&mut self.midi.pattern_only, false, "Whole song (the playlist)");
             ui.radio_value(&mut self.midi.pattern_only, true, format!("Current pattern ({pattern_name})"));
-            ui.label(RichText::new("One track per channel at 96 PPQ, with the tempo.").small().color(col::DIM));
+            ui.label(RichText::new("One track per channel at 96 PPQ, with the tempo.").small().color(col::dim()));
             ui.separator();
             go = ui.button("Export").clicked();
         });
@@ -1091,11 +1124,12 @@ impl App {
                 v
             })
             .unwrap_or_default();
-        egui::Window::new("Import MIDI").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Import MIDI").open(&mut open).collapsible(false).resizable(false).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("Import MIDI"));
             ui.label("MIDI file (type 0 or 1)");
             ui.add(egui::TextEdit::singleline(&mut self.midi.import_path).hint_text("/path/to/song.mid").desired_width(320.0));
             if !found.is_empty() {
-                ui.label(RichText::new(format!("In {}:", store::projects_dir().display())).small().color(col::DIM));
+                ui.label(RichText::new(format!("In {}:", store::projects_dir().display())).small().color(col::dim()));
                 egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                     for f in &found {
                         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1106,7 +1140,7 @@ impl App {
                 });
             }
             ui.checkbox(&mut self.midi.use_tempo, "Use the file's tempo");
-            ui.label(RichText::new("Notes go into a new pattern, one new channel per track.").small().color(col::DIM));
+            ui.label(RichText::new("Notes go into a new pattern, one new channel per track.").small().color(col::dim()));
             ui.separator();
             go = ui.add_enabled(!self.midi.import_path.trim().is_empty(), egui::Button::new("Import")).clicked();
         });
@@ -1276,7 +1310,9 @@ impl App {
 
     // ------------------------------------------------------------------ top bar
     fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menu").exact_height(24.0).frame(egui::Frame::new().fill(col::DARK).inner_margin(egui::Margin::symmetric(6, 2))).show(ctx, |ui| {
+        let menu_margin = egui::Margin::symmetric(6, 2);
+        egui::TopBottomPanel::top("menu").exact_height(24.0).frame(glass::panel_frame(ctx, col::dark(), menu_margin, egui::Margin::ZERO)).show(ctx, |ui| {
+            glass::panel_surface(ui, menu_margin, egui::Margin::ZERO, 0.0, false);
             ui.horizontal_centered(|ui| {
                 let (dr, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 let c = dr.center();
@@ -1360,7 +1396,7 @@ impl App {
                             Focus::Rack => "Acts on: channel rack",
                         })
                         .size(10.0)
-                        .color(col::DIM),
+                        .color(col::dim()),
                     );
                 });
                 ui.menu_button("ADD", |ui| {
@@ -1413,6 +1449,11 @@ impl App {
                     ui.checkbox(&mut self.show_browser, "Browser  (F8)");
                     ui.checkbox(&mut self.show_mixer, "Mixer  (F9)");
                     ui.checkbox(&mut self.show_channel, "Channel settings");
+                    ui.separator();
+                    if ui.button("Appearance…").clicked() {
+                        self.show_appearance = true;
+                        ui.close();
+                    }
                 });
                 ui.menu_button("HELP", |ui| {
                     if ui.button("Shortcuts").clicked() {
@@ -1422,15 +1463,19 @@ impl App {
                 });
                 ui.add_space(16.0);
                 let (r, _) = ui.allocate_exact_size(vec2(420.0, 18.0), Sense::hover());
-                ui.painter().rect_filled(r, 2.0, col::DARKER);
-                ui.painter().text(r.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &self.hint, FontId::proportional(11.5), col::DIM);
+                ui.painter().rect_filled(r, 2.0, col::darker());
+                ui.painter().text(r.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &self.hint, FontId::proportional(11.5), col::dim());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(&self.project.name).color(col::TEXT));
+                    ui.label(RichText::new(&self.project.name).color(col::text()));
                 });
             });
         });
 
-        egui::TopBottomPanel::top("transport").exact_height(52.0).frame(egui::Frame::new().fill(col::PANEL).inner_margin(egui::Margin::symmetric(8, 6))).show(ctx, |ui| {
+        let transport_margin = egui::Margin::symmetric(8, 6);
+        let transport_gap = egui::Margin { left: 8, right: 8, top: 4, bottom: 4 };
+        let transport_h = if glass::active(ctx) { 52.0 + 8.0 } else { 52.0 };
+        egui::TopBottomPanel::top("transport").exact_height(transport_h).frame(glass::panel_frame(ctx, col::panel(), transport_margin, transport_gap)).show(ctx, |ui| {
+            glass::panel_surface(ui, transport_margin, transport_gap, f32::from(glass::ISLAND_RADIUS), true);
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // PAT / SONG
@@ -1527,7 +1572,7 @@ impl App {
                 // pattern selector
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(RichText::new("PATTERN").size(9.0).color(col::DIM));
+                    ui.label(RichText::new("PATTERN").size(9.0).color(col::dim()));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if widgets::flat_button(ui, "◀", false, 18.0, 20.0, col::ACCENT).clicked() && self.current_pattern > 0 {
@@ -1602,7 +1647,7 @@ impl App {
                         if v == 0 {
                             crate::playlist::automation_menu(&kresp, AutomationTarget::MasterVolume, &mut self.auto_create);
                         }
-                        ui.label(RichText::new(label).size(9.0).color(col::DIM));
+                        ui.label(RichText::new(label).size(9.0).color(col::dim()));
                     });
                 }
                 ui.add_space(8.0);
@@ -1626,9 +1671,9 @@ impl App {
                 // cpu / voices
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(RichText::new(format!("CPU {:>3.0}%", self.load * 100.0)).size(10.0).monospace().color(col::TEXT));
-                    ui.label(RichText::new(format!("POLY {:>3}", self.voices)).size(10.0).monospace().color(col::TEXT));
-                    ui.label(RichText::new(if self.audio_ok { "AUDIO ON" } else { "NO AUDIO" }).size(9.0).color(if self.audio_ok { col::GREEN } else { col::DIM }));
+                    ui.label(RichText::new(format!("CPU {:>3.0}%", self.load * 100.0)).size(10.0).monospace().color(col::text()));
+                    ui.label(RichText::new(format!("POLY {:>3}", self.voices)).size(10.0).monospace().color(col::text()));
+                    ui.label(RichText::new(if self.audio_ok { "AUDIO ON" } else { "NO AUDIO" }).size(9.0).color(if self.audio_ok { col::GREEN } else { col::dim() }));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
@@ -1663,13 +1708,15 @@ impl App {
 
     // ------------------------------------------------------------------ browser
     fn browser(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("browser").default_width(190.0).resizable(true).frame(egui::Frame::new().fill(col::PANEL).inner_margin(egui::Margin::same(0))).show(ctx, |ui| {
+        let gap = egui::Margin { left: 8, right: 4, top: 8, bottom: 8 };
+        egui::SidePanel::left("browser").default_width(190.0).resizable(true).frame(glass::panel_frame(ctx, col::panel(), egui::Margin::same(0), gap)).show(ctx, |ui| {
+            glass::panel_surface(ui, egui::Margin::same(0), gap, f32::from(glass::ISLAND_RADIUS), true);
             widgets::panel_header(ui, "  BROWSER");
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.add_space(4.0);
-                egui::CollapsingHeader::new(RichText::new("Current project").color(col::TEXT).strong()).default_open(true).show(ui, |ui| {
-                    egui::CollapsingHeader::new(RichText::new("Patterns").color(col::DIM)).default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("Current project").color(col::text()).strong()).default_open(true).show(ui, |ui| {
+                    egui::CollapsingHeader::new(RichText::new("Patterns").color(col::dim())).default_open(true).show(ui, |ui| {
                         for i in 0..self.project.patterns.len() {
                             let p = &self.project.patterns[i];
                             let sel = i == self.current_pattern;
@@ -1677,14 +1724,14 @@ impl App {
                             ui.horizontal(|ui| {
                                 let (sw, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
                                 ui.painter().rect_filled(sw, 1.5, pc);
-                                let txt = RichText::new(&p.name).color(if sel { col::ACCENT } else { col::TEXT });
+                                let txt = RichText::new(&p.name).color(if sel { col::ACCENT } else { col::text() });
                                 if ui.selectable_label(sel, txt).clicked() {
                                     self.current_pattern = i;
                                 }
                             });
                         }
                     });
-                    egui::CollapsingHeader::new(RichText::new("Channels").color(col::DIM)).default_open(true).show(ui, |ui| {
+                    egui::CollapsingHeader::new(RichText::new("Channels").color(col::dim())).default_open(true).show(ui, |ui| {
                         for i in 0..self.project.channels.len() {
                             let c = &self.project.channels[i];
                             let sel = i == self.selected_channel;
@@ -1695,18 +1742,18 @@ impl App {
                         }
                     });
                 });
-                egui::CollapsingHeader::new(RichText::new("Instruments").color(col::TEXT).strong()).default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("Instruments").color(col::text()).strong()).default_open(true).show(ui, |ui| {
                     for k in InstKind::offered(FILE_ACCESS) {
                         let sym = if k.is_drum() { "•" } else { "♫" };
-                        let r = ui.selectable_label(false, RichText::new(format!("{sym} {}", k.label())).color(col::TEXT));
+                        let r = ui.selectable_label(false, RichText::new(format!("{sym} {}", k.label())).color(col::text()));
                         if r.on_hover_text("Click to add to the channel rack").clicked() {
                             self.add_channel(k);
                         }
                     }
                 });
-                egui::CollapsingHeader::new(RichText::new("Effects").color(col::TEXT).strong()).default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("Effects").color(col::text()).strong()).default_open(true).show(ui, |ui| {
                     for fx in FxKind::ALL {
-                        let r = ui.selectable_label(false, RichText::new(format!("⚙ {}", fx.label())).color(col::TEXT));
+                        let r = ui.selectable_label(false, RichText::new(format!("⚙ {}", fx.label())).color(col::text()));
                         if r.on_hover_text("Click to load into the selected mixer track").clicked() {
                             let ins = &mut self.project.mixer[self.selected_insert];
                             if let Some((s, slot)) = ins.slots.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
@@ -1720,7 +1767,7 @@ impl App {
                         }
                     }
                 });
-                egui::CollapsingHeader::new(RichText::new("Projects").color(col::TEXT).strong()).default_open(false).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("Projects").color(col::text()).strong()).default_open(false).show(ui, |ui| {
                     if ui.selectable_label(false, "• Demo song").clicked() {
                         self.set_project(Project::demo());
                     }
@@ -1774,7 +1821,8 @@ impl App {
     fn open_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_open;
         let mut chosen = None;
-        egui::Window::new("Open saved project").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Open saved project").open(&mut open).collapsible(false).resizable(false).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("Open saved project"));
             let list = store::list();
             if list.is_empty() {
                 ui.label("Nothing saved yet");
@@ -1793,7 +1841,8 @@ impl App {
     }
 
     fn help(&mut self, ctx: &egui::Context) {
-        egui::Window::new("Shortcuts").open(&mut self.show_help).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Shortcuts").open(&mut self.show_help).collapsible(false).resizable(false).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, egui::Id::new("Shortcuts"));
             let mut rows = vec![
                 ("Space", "Play / pause"),
                 ("⇧Space", "Audition the selected piano-roll notes once"),
@@ -1862,12 +1911,122 @@ impl App {
     }
 }
 
+impl App {
+    /// Sets the palette and style for this frame's glass setting and hands the settings to the
+    /// surfaces. With glass on, paints the playlist backdrop the panels blur.
+    fn update_glass(&mut self, ctx: &egui::Context) {
+        self.glass = self.glass.sanitized();
+        let on = self.glass.enabled;
+        col::set_glass(on);
+        if self.style_glass != Some(on) {
+            self.style_glass = Some(on);
+            setup_style(ctx, on);
+        }
+        let state = glass::GlassCtx { on, look: GlassLook::at(self.glass.amount), gl: self.glass_gl.clone(), failed: self.glass_failed.clone() };
+        glass::publish(ctx, &state);
+        if on && self.glass_failed.load(std::sync::atomic::Ordering::Relaxed) && !self.glass_failed_seen {
+            self.glass_failed_seen = true;
+            ctx.request_repaint();
+        }
+        let islands = glass::take_islands(ctx);
+        if on {
+            self.paint_backdrop(ctx, &islands);
+        }
+    }
+
+    /// Writes the appearance settings once they stop changing (not while a slider is held).
+    fn save_glass_prefs(&mut self, ctx: &egui::Context) {
+        if self.glass_forced || self.glass == self.glass_saved || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.glass_saved = self.glass;
+        if let Ok(json) = serde_json::to_string_pretty(&serde_json::json!({ "glass": self.glass })) {
+            let _ = store::prefs_write(&json);
+        }
+    }
+
+    fn appearance_window(&mut self, ctx: &egui::Context) {
+        const WIDTH: f32 = 288.0;
+        let id = egui::Id::new("Appearance");
+        let mut open = self.show_appearance;
+        let start = egui::pos2(ctx.content_rect().right() - WIDTH - 28.0, 100.0);
+        egui::Window::new("Appearance").open(&mut open).collapsible(false).resizable(false).default_pos(start).glass(ctx).show(ctx, |ui| {
+            glass::window_surface(ui, id);
+            ui.set_width(WIDTH);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.checkbox(&mut self.glass.enabled, "Glass");
+            ui.add_enabled_ui(self.glass.enabled, |ui| {
+                ui.spacing_mut().slider_width = WIDTH;
+                let mut amount = self.glass.amount;
+                let slider = ui.add(egui::Slider::new(&mut amount, 0.0..=1.0).show_value(false));
+                if slider.changed() {
+                    self.glass.amount = amount;
+                    self.glass.follow_system = false;
+                }
+                let (row, _) = ui.allocate_exact_size(vec2(WIDTH, 18.0), Sense::hover());
+                let p = ui.painter();
+                for t in [0.0, 0.5, 1.0] {
+                    let x = egui::lerp((slider.rect.left() + 8.0)..=(slider.rect.right() - 8.0), t);
+                    p.line_segment([egui::pos2(x, row.top() - 2.0), egui::pos2(x, row.top() + 4.0)], Stroke::new(1.0_f32, col::dim()));
+                }
+                p.text(row.left_top() + vec2(0.0, 6.0), Align2::LEFT_TOP, "Clear", FontId::proportional(10.0), col::dim());
+                p.text(row.right_top() + vec2(0.0, 6.0), Align2::RIGHT_TOP, "Tinted", FontId::proportional(10.0), col::dim());
+            });
+            #[cfg(target_os = "macos")]
+            ui.add_enabled(self.glass.enabled, egui::Checkbox::new(&mut self.glass.follow_system, "Follow system setting"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if ui.button("Reset").clicked() {
+                    self.glass = GlassPrefs::default();
+                }
+            });
+        });
+        self.show_appearance = open;
+    }
+}
+
+/// The saved appearance settings, or the ones given on the command line. A run with `--glass` or
+/// `--screenshot` ignores what is saved and never writes it.
+fn load_glass_prefs(from_args: Option<GlassPrefs>, screenshot: bool) -> (GlassPrefs, bool) {
+    if let Some(g) = from_args {
+        return (g.sanitized(), true);
+    }
+    if screenshot {
+        return (GlassPrefs::default(), true);
+    }
+    let saved = store::prefs_read()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("glass").cloned())
+        .and_then(|g| serde_json::from_value::<GlassPrefs>(g).ok())
+        .unwrap_or_default();
+    #[allow(unused_mut)]
+    let mut prefs = saved.sanitized();
+    #[cfg(target_os = "macos")]
+    if prefs.follow_system {
+        if let Some(amount) = system_glass_amount() {
+            prefs.amount = amount;
+        }
+    }
+    (prefs, false)
+}
+
+/// The system's glass slider (0 clear to 1 tinted), or 1 with Reduce transparency on. `None` when
+/// the system does not say.
+#[cfg(target_os = "macos")]
+fn system_glass_amount() -> Option<f32> {
+    let read = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("defaults").args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    crate::look::system_amount(read(&["read", "-g", "NSGlassTintAmount"]).as_deref(), read(&["read", "com.apple.universalaccess", "reduceTransparency"]).as_deref())
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.first_frame {
             self.first_frame = false;
             self.mark();
         }
+        self.update_glass(ctx);
         self.sync_from_engine();
         self.auto_create.refresh(&self.project);
         if self.screenshot.is_none() {
@@ -1900,6 +2059,9 @@ impl eframe::App for App {
         self.automation_clip_editor(ctx);
         if self.show_help {
             self.help(ctx);
+        }
+        if self.show_appearance {
+            self.appearance_window(ctx);
         }
         if self.show_open {
             self.open_window(ctx);
@@ -1963,6 +2125,13 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         self.handle_screenshot(ctx);
+        self.save_glass_prefs(ctx);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(gl), Ok(mut r)) = (gl, self.glass_gl.lock()) {
+            r.destroy(gl);
+        }
     }
 }
 
@@ -1983,9 +2152,9 @@ fn transport_icon(ui: &mut egui::Ui, icon: TransportIcon, active: bool, c: Color
         if active {
             widgets::shade(c, 0.45)
         } else if resp.hovered() {
-            col::PANEL_HI
+            col::panel_hi()
         } else {
-            col::DARK
+            col::dark()
         },
     );
     p.rect_stroke(r, 4.0, Stroke::new(1.0_f32, if active { c } else { col::GRID }), egui::StrokeKind::Inside);
@@ -2066,21 +2235,31 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect::<String>().trim().to_string()
 }
 
-fn setup_style(ctx: &egui::Context) {
+fn setup_style(ctx: &egui::Context, glass_on: bool) {
     let mut v = egui::Visuals::dark();
-    v.panel_fill = col::PANEL;
-    v.window_fill = col::PANEL;
-    v.extreme_bg_color = col::DARKER;
-    v.faint_bg_color = col::DARK;
+    v.panel_fill = col::panel();
+    v.window_fill = col::panel();
+    v.extreme_bg_color = col::darker();
+    v.faint_bg_color = col::dark();
     v.window_stroke = Stroke::new(1.0_f32, col::GRID_BAR);
     v.window_corner_radius = egui::CornerRadius::same(4);
     v.selection.bg_fill = widgets::shade(col::ACCENT, 0.45);
     v.selection.stroke = Stroke::new(1.0_f32, col::ACCENT);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, col::TEXT);
-    v.widgets.inactive.bg_fill = col::DARK;
-    v.widgets.inactive.weak_bg_fill = col::DARK;
-    v.widgets.hovered.weak_bg_fill = col::PANEL_HI;
-    v.override_text_color = Some(col::TEXT);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, col::text());
+    v.widgets.inactive.bg_fill = col::dark();
+    v.widgets.inactive.weak_bg_fill = col::dark();
+    v.widgets.hovered.weak_bg_fill = col::panel_hi();
+    v.override_text_color = Some(col::text());
+    if glass_on {
+        let [r, g, b] = crate::look::TINT;
+        v.window_fill = Color32::from_rgba_unmultiplied(r, g, b, 240);
+        v.window_corner_radius = egui::CornerRadius::same(glass::WINDOW_RADIUS);
+        v.menu_corner_radius = egui::CornerRadius::same(10);
+        v.window_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(30));
+        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = egui::CornerRadius::same(7);
+        }
+    }
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(4.0, 3.0);

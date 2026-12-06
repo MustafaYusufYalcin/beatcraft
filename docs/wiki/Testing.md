@@ -6,7 +6,7 @@
 cargo test
 ```
 
-This runs 232 tests and takes a few seconds. They need no audio device, no network and no window.
+This runs 239 tests and takes a few seconds. They need no audio device, no network and no window.
 Tests that write files use names like `beatcraft-test-<process id>-<name>` in your temporary folder
 and remove them when they finish.
 
@@ -30,9 +30,9 @@ shared module's tests run once, in the CLI binary, instead of twice. Unit tests 
 `#[cfg(test)] mod tests` at the bottom of each file. Integration tests are in `tests/cli.rs` and run the
 real binary through `env!("CARGO_BIN_EXE_beatcraft-cli")`.
 
-## What the 232 tests cover
+## What the 239 tests cover
 
-219 unit tests in the CLI binary and 13 integration tests.
+226 unit tests in the CLI binary and 13 integration tests.
 
 | File | Tests | Covers |
 |---|---|---|
@@ -41,6 +41,7 @@ real binary through `env!("CARGO_BIN_EXE_beatcraft-cli")`.
 | `src/engine.rs` | 37 | Silence for an empty song, steps on the grid, swing, step shift, pan and pitch, mute and solo of channels and tracks, no re-triggering after the song ends, WAV headers and 24-bit/48 kHz output, export ranges and refused options, clip looping, cutting and offsets, a deterministic demo render, effects only working when loaded, pattern mode looping, a repaired broken project, metronome and count-in, sidechain ducking and processing order (also when a send goes to the route's own target), bus routing and sends, automation of the master, inserts, channels and tempo, clips winning over lanes, and the audition |
 | `src/commands.rs` | 47 | Every command id is known, the list output, project, channel, pattern, step, `step.set_param`, note, clip, track, mixer, effect, routing, compressor and sidechain commands (a sidechain is checked against a route or send in the same call, and must be a number or null), clone and move, the limit and overflow errors, transport and loop, markers, WAV export and its options, the MIDI export and import, `channel.load_sample`, the LFO fields of `channel.set` (a refused call changes nothing), automation clips and their targets, and that only the commands in `PATH_COMMANDS` take a path (the MCP file-access check relies on it) |
 | `src/edit.rs` | 36 | Undo history, snap grids, selections, copy, paste, duplicate, nudge, transpose and the other note and clip transforms, step-rectangle copy, paste and clear, the playlist's follow-the-playhead paging, flags of markers on the same bar sitting side by side, and the playlist drawn past its last marker |
+| `src/look.rs` | 7 | The glass look: the three anchors are exact, quarter amounts are midpoints, bad amounts clamp, tint and blur never fall as the amount rises, text stays readable (contrast) over white and over the brightest clip at every amount, the system amount is read from the two `defaults` outputs, and the saved settings default, round-trip and clamp |
 | `src/midi.rs` | 9 | Velocity mapping, the instrument picked for imported parts, MIDI channel assignment, song export looping clips, steps written as notes with their own pitch and shift, solo of tracks and channels, tempo automation written as tempo changes, and notes left without a note-off |
 | `src/sample.rs` | 4 | Reading 8, 16, 24 and 32-bit PCM and float WAV files, mono and stereo; missing and garbage files are errors; interpolation and the end of the audio; reading faster than the file without folding high partials down |
 | `tests/cli.rs` | 13 | `list` prints 43 commands, `run` creates and `info` reads a project, `info` and `render` refuse a missing file, bad input and exit codes, the trap-beat example script renders a WAV (Unix only), a hand-broken project file still works, a full MCP session over stdio, and the confined MCP server (roots, `..` and symlink escapes, read-only roots, bad arguments, the paths of the MIDI commands, samples read only inside the read roots) |
