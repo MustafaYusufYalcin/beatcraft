@@ -31,6 +31,15 @@ slider (and from Reduce transparency); moving the slider switches that off. The 
 `settings.json` in the projects folder (in the browser, in local storage), not in the project. To try a value
 for one run without saving it, start the app with `BeatCraft --glass off` or `BeatCraft --glass 0.3`.
 
+### "System glass" on macOS
+
+On macOS 26 and later BeatCraft draws its glass surfaces with the operating system's own glass material, and the
+Appearance window says "Using the system glass". With **Follow system setting** on, the system's own glass slider
+(System Settings, Appearance) decides how clear or tinted it is; moving BeatCraft's slider takes over (the left third
+is the system's clear style, the rest the regular style; toward the tinted end BeatCraft adds a little tint and
+darkens the playlist picture behind the glass, so text stays readable). Windows, Linux, the browser and older macOS use
+BeatCraft's own look. `BeatCraft --glass-backend shader` uses that look on macOS for one run, for comparison.
+
 ## Files
 
 - **Where are my projects and WAV files?** In the `BeatCraft` folder inside your Music folder:

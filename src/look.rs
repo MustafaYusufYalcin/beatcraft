@@ -68,6 +68,40 @@ impl GlassLook {
     }
 }
 
+/// How the system's own glass is set for a given setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeLook {
+    /// The see-through style instead of the regular one.
+    pub clear: bool,
+    /// How much of the glass tint colour is added (0 means untinted).
+    pub tint_alpha: f32,
+    /// How much the playlist copy under the glass is darkened (1 leaves it alone), so the text
+    /// on the glass stays readable over bright clips.
+    pub backdrop_shade: f32,
+}
+
+/// The most tint the slider adds. Measured on the system glass: a window that is active and one
+/// that has never been active draw heavily tinted glass in opposite ways (dark against bright), so
+/// the tint stays small and the "tinted" end is made calm by darkening the playlist copy under it.
+const NATIVE_TINT_MAX: f32 = 0.25;
+
+/// Maps the Clear to Tinted setting onto the system glass. Following the system leaves the glass
+/// untinted so the system's own slider decides. Otherwise the left third is the clear style with a
+/// little tint, and the rest is the regular style with a little more; the playlist copy under the
+/// glass gets darker toward the tinted end, which keeps the text on it readable.
+pub fn native_look(prefs: GlassPrefs) -> NativeLook {
+    if prefs.follow_system {
+        return NativeLook { clear: false, tint_alpha: 0.0, backdrop_shade: 0.75 };
+    }
+    let a = prefs.sanitized().amount;
+    if a < 0.34 {
+        NativeLook { clear: true, tint_alpha: 0.20 * a / 0.34, backdrop_shade: 0.45 }
+    } else {
+        let t = (a - 0.34) / 0.66;
+        NativeLook { clear: false, tint_alpha: 0.10 + (NATIVE_TINT_MAX - 0.10) * t, backdrop_shade: 0.47 - 0.15 * t }
+    }
+}
+
 /// The starting amount from the system's two appearance settings, given what `defaults read` printed
 /// for each (`None` when it printed nothing or failed): Reduce transparency on gives 1, otherwise the
 /// system's glass slider, clamped to 0..1. `None` when the system says nothing usable.
@@ -165,6 +199,34 @@ mod tests {
         assert_eq!(system_amount(Some("banana"), None), None);
         assert_eq!(system_amount(Some("NaN"), None), None);
         assert_eq!(system_amount(None, None), None);
+    }
+
+    #[test]
+    fn native_glass_follows_the_slider_or_the_system() {
+        let p = |amount, follow_system| GlassPrefs { enabled: true, amount, follow_system };
+        let follow = native_look(p(0.9, true));
+        assert_eq!((follow.clear, follow.tint_alpha), (false, 0.0));
+        assert!(native_look(p(0.0, false)).clear);
+        assert_eq!(native_look(p(0.0, false)).tint_alpha, 0.0);
+        assert!(native_look(p(0.33, false)).clear);
+        assert!(!native_look(p(0.34, false)).clear);
+        assert!((native_look(p(1.0, false)).tint_alpha - NATIVE_TINT_MAX).abs() < 1e-6);
+        assert_eq!(native_look(p(f32::NAN, false)), native_look(p(0.5, false)));
+    }
+
+    #[test]
+    fn native_tint_rises_and_the_backdrop_darkens_with_the_slider() {
+        let (mut prev, mut prev_shade) = (0.0, 1.0);
+        for step in 0..=100 {
+            let look = native_look(GlassPrefs { enabled: true, amount: step as f32 / 100.0, follow_system: false });
+            assert!(look.tint_alpha <= NATIVE_TINT_MAX && (0.0..=1.0).contains(&look.backdrop_shade));
+            if step != 34 {
+                assert!(look.tint_alpha >= prev, "step {step}");
+                assert!(look.backdrop_shade <= prev_shade, "step {step}");
+            }
+            prev = look.tint_alpha;
+            prev_shade = look.backdrop_shade;
+        }
     }
 
     #[test]

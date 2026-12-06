@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- System glass on macOS 26 and later: the glass surfaces (top strip, transport, browser, mixer, floating windows,
+  menus and tooltips) are now the operating system's own glass material instead of BeatCraft's imitation, with the
+  playlist showing through it. Appearance still has the Clear to Tinted slider (Clear is the system's clear style, the
+  rest the regular style, with the picture behind the glass getting darker toward Tinted); with "Follow system setting" the system's own slider decides. The window's title bar sits
+  under the top strip, which also drags the window and maximises on a double click. Everywhere else (the browser,
+  Windows, Linux, older macOS) and for `--screenshot` the BeatCraft look is used; `--glass-backend shader` picks it for
+  one run.
 - Glass look: the toolbar, browser, mixer and every floating window are now translucent glass that blurs and tints
   what is behind it (bright content is toned down, dark content shows through), with the playlist and piano-roll grids staying solid. VIEW, Appearance… opens a slider
   from Clear to Tinted (live) with a Glass on/off switch, a Reset button and, on macOS, "Follow system setting",

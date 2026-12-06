@@ -7,6 +7,8 @@ mod app;
 mod edit;
 mod engine;
 mod glass;
+#[cfg(target_os = "macos")]
+mod glass_native;
 mod icon;
 #[allow(dead_code)] // the contrast checks are used by the tests only
 mod look;
@@ -25,6 +27,18 @@ mod widgets;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
+/// The system's glass is used on macOS 26 and later, except for `--screenshot` (which always draws
+/// the shader look, so the pictures stay the same) and `--glass-backend shader`.
+#[cfg(target_os = "macos")]
+fn native_glass_wanted(screenshot: bool, shader_forced: bool) -> bool {
+    !screenshot && !shader_forced && glass_native::available()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+fn native_glass_wanted(_screenshot: bool, _shader_forced: bool) -> bool {
+    false
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -33,6 +47,7 @@ fn main() -> eframe::Result<()> {
     let mut icon_out: Option<(PathBuf, u32)> = None;
     let mut open: Option<PathBuf> = None;
     let mut glass: Option<look::GlassPrefs> = None;
+    let mut shader_forced = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -48,6 +63,17 @@ fn main() -> eframe::Result<()> {
                 if glass.is_none() {
                     eprintln!("--glass takes off or a number from 0 to 1");
                     std::process::exit(2);
+                }
+                i += 1;
+            }
+            "--glass-backend" if i + 1 < args.len() => {
+                match args[i + 1].as_str() {
+                    "shader" => shader_forced = true,
+                    "native" => {}
+                    _ => {
+                        eprintln!("--glass-backend takes shader or native");
+                        std::process::exit(2);
+                    }
                 }
                 i += 1;
             }
@@ -87,16 +113,31 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1600.0, 960.0])
-            .with_min_inner_size([1100.0, 700.0])
-            .with_title("BeatCraft")
-            .with_app_id("io.github.mustafayusufyalcin.beatcraft")
-            .with_icon(std::sync::Arc::new(icon::icon_data())),
-        ..Default::default()
-    };
-    eframe::run_native("BeatCraft", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, open, glass)))))
+    let native_glass = native_glass_wanted(screenshot.is_some(), shader_forced);
+    #[allow(unused_mut)]
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_transparent(native_glass)
+        .with_inner_size([1600.0, 960.0])
+        .with_min_inner_size([1100.0, 700.0])
+        .with_title("BeatCraft")
+        .with_app_id("io.github.mustafayusufyalcin.beatcraft")
+        .with_icon(std::sync::Arc::new(icon::icon_data()));
+    if cfg!(target_os = "macos") && native_glass {
+        // the glass strip runs under the title bar, with the window buttons on top of it
+        viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    }
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("BEATCRAFT_DEBUG_NO_ACTIVATE").is_some() {
+        // for scripted runs: start behind the active app instead of taking its focus
+        options.viewport = options.viewport.with_active(false);
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+            builder.with_activate_ignoring_other_apps(false);
+        }));
+    }
+    eframe::run_native("BeatCraft", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, open, glass, native_glass)))))
 }
 
 /// Web build: started by trunk from index.html (canvas id "beatcraft").
@@ -110,7 +151,7 @@ fn main() {
             .and_then(|d| d.get_element_by_id("beatcraft"))
             .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
             .expect("canvas #beatcraft missing");
-        let _ = eframe::WebRunner::new().start(canvas, options, Box::new(|cc| Ok(Box::new(app::App::new(cc, None, None, None))))).await;
+        let _ = eframe::WebRunner::new().start(canvas, options, Box::new(|cc| Ok(Box::new(app::App::new(cc, None, None, None, false))))).await;
         if let Some(l) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("loading")) {
             l.remove();
         }

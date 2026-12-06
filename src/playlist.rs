@@ -3,6 +3,7 @@
 use crate::app::{App, ClipDrag, Focus, PlaylistTool};
 use crate::edit::{self, Selection, Snap};
 use crate::glass;
+use crate::glass::NativeRect;
 use crate::glass::WindowExt as _;
 use crate::model::*;
 use crate::piano::snap_box;
@@ -34,19 +35,25 @@ pub const SHOWN_TRACKS: usize = 64;
 
 impl App {
     /// With glass on: a plain copy of the playlist (lane stripes and clips, no text; repeated sideways
-    /// and downwards) over the whole window, painted before any panel so the glass panels blur it and the clips seem to continue
-    /// under them. The real playlist is drawn opaque on top.
+    /// and downwards) over the whole window, painted before any panel so the glass panels blur it and
+    /// the clips seem to continue under them. The real playlist is drawn opaque on top.
     pub fn paint_backdrop(&self, ctx: &egui::Context, islands: &[(Rect, egui::Margin)]) {
-        let Some((origin, tick_px)) = self.pl_geom else { return };
         let p = ctx.layer_painter(egui::LayerId::background());
-        let screen = ctx.content_rect();
-        p.rect_filled(screen, 0.0, col::BG);
+        for b in self.backdrop_rects(ctx.content_rect(), islands) {
+            p.rect_filled(b.rect, b.radius, b.color);
+        }
+    }
+
+    /// The rectangles of the backdrop, bottom to top, from the playlist geometry of the last frame.
+    pub fn backdrop_rects(&self, screen: Rect, islands: &[(Rect, egui::Margin)]) -> Vec<NativeRect> {
+        let Some((origin, tick_px)) = self.pl_geom else { return Vec::new() };
+        let mut out = vec![NativeRect { rect: screen, color: col::BG, radius: 0.0 }];
         let first = ((screen.top() - origin.y) / TRACK_H).floor() as i64;
         let last = ((screen.bottom() - origin.y) / TRACK_H).ceil() as i64;
         for t in first..=last {
             let y = origin.y + t as f32 * TRACK_H;
-            let c = if t.rem_euclid(2) == 0 { Color32::from_rgb(0x30, 0x38, 0x3d) } else { Color32::from_rgb(0x2c, 0x34, 0x39) };
-            p.rect_filled(Rect::from_min_max(pos2(screen.left(), y), pos2(screen.right(), y + TRACK_H)), 0.0, c);
+            let color = if t.rem_euclid(2) == 0 { Color32::from_rgb(0x30, 0x38, 0x3d) } else { Color32::from_rgb(0x2c, 0x34, 0x39) };
+            out.push(NativeRect { rect: Rect::from_min_max(pos2(screen.left(), y), pos2(screen.right(), y + TRACK_H)), color, radius: 0.0 });
         }
         // The song is repeated sideways (as it loops) and its used tracks downwards, so there is
         // something to blur under every panel, not only where the arrangement happens to be.
@@ -55,15 +62,15 @@ impl App {
         let (m_lo, m_hi) =
             (((screen.top() - origin.y) / (TRACK_H * used_tracks as f32)).floor() as i64 - 1, ((screen.bottom() - origin.y) / (TRACK_H * used_tracks as f32)).ceil() as i64);
         let (k_lo, k_hi) = (((screen.left() - origin.x) / song_w).floor() as i64 - 1, ((screen.right() - origin.x) / song_w).ceil() as i64);
-        let block = |track: usize, start: u32, len: u32, c: Color32, muted: bool| {
+        let mut block = |track: usize, start: u32, len: u32, c: Color32, muted: bool| {
             for m in m_lo..=m_hi {
                 let y = origin.y + (track as i64 + m * used_tracks as i64) as f32 * TRACK_H + 1.0;
                 for k in k_lo..=k_hi {
                     let x = origin.x + k as f32 * song_w + start as f32 * tick_px;
                     let r = Rect::from_min_size(pos2(x, y), vec2((len as f32 * tick_px - 1.0).max(4.0), TRACK_H - 3.0));
                     if r.intersects(screen) {
-                        p.rect_filled(r, 3.0, widgets::shade(c, if muted { 0.4 } else { 0.85 }));
-                        p.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 13.0)), 3.0, widgets::shade(c, if muted { 0.55 } else { 1.0 }));
+                        out.push(NativeRect { rect: r, color: widgets::shade(c, if muted { 0.4 } else { 0.85 }), radius: 3.0 });
+                        out.push(NativeRect { rect: Rect::from_min_size(r.min, vec2(r.width(), 13.0)), color: widgets::shade(c, if muted { 0.55 } else { 1.0 }), radius: 3.0 });
                     }
                 }
             }
@@ -86,9 +93,10 @@ impl App {
                 Rect::from_min_max(pos2(outer.min.x, r.min.y), pos2(r.min.x, r.max.y)),
                 Rect::from_min_max(pos2(r.max.x, r.min.y), pos2(outer.max.x, r.max.y)),
             ] {
-                p.rect_filled(strip, 0.0, col::BG);
+                out.push(NativeRect { rect: strip, color: col::BG, radius: 0.0 });
             }
         }
+        out
     }
 
     pub fn playlist(&mut self, ctx: &egui::Context) {

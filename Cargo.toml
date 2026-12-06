@@ -34,6 +34,13 @@ cpal = { version = "0.16", features = ["wasm-bindgen"] }
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Storage"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow", "NSGlassEffectView", "NSBox", "NSColor", "NSAppearance", "NSGraphics"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSString", "NSObject", "NSArray"] }
+raw-window-handle = "0.6.2"
+winit = { version = "0.30.13", default-features = false }
+
 [build-dependencies]
 winresource = "0.1"
 

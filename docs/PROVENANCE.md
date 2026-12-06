@@ -27,6 +27,8 @@ These rules are ours and are explained in the wiki's [Sound Engine](wiki/Sound-E
   number in `src/look.rs`) is our own, arrived at from our own mock-ups. On macOS the app reads the user's system
   appearance preferences (the glass slider and Reduce transparency, with `defaults read`) only to pick the amount it
   starts from.
+- on macOS 26 and later the glass surfaces are the operating system's own glass material, drawn through the public AppKit
+  API (`NSGlassEffectView`); BeatCraft only places the views and picks the style and tint. The shader look stays our own.
 - the 3-band biquad EQ uses Robert Bristow-Johnson's public-domain Audio EQ Cookbook equations (Low Shelf, Peaking, High Shelf in Direct Form II Transposed).
 - automation clips (curves joined by straight lines, read once per 64-sample block, the later clip winning) and the
   compressor's sidechain keying are explained in the Sound Engine page; their numbers are ours.

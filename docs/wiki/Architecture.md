@@ -42,6 +42,7 @@ in both, and the unit tests run once, through the CLI binary (see [Testing](Test
 | `src/playlist.rs` | The playlist, and the plain copy of it (`paint_backdrop`) that the glass panels blur |
 | `src/mixer.rs` | The mixer strips and the effect slots |
 | `src/widgets.rs` | Knobs, faders, meters, buttons and the colour palette (`col::panel()`, `dark()`, `text()` and the others change with the glass setting) |
+| `src/glass_native.rs` | macOS 26 and later only: the system's glass. Three layers in one window, bottom to top: a plain-view copy of the playlist (the backdrop), one `NSGlassEffectView` per glass surface, and egui's own GL view, made transparent, which cuts a hole (`glass::hole`) wherever a surface is so the glass below shows through. The views are pooled and only touched when their frame changed |
 | `src/look.rs` | The glass settings (`GlassPrefs`) and the recipe from the Clear to Tinted amount to the renderer's numbers (`GlassLook::at`), with the contrast checks. Pure, so its tests run through the CLI binary |
 | `src/glass.rs` | The glass renderer: two egui paint callbacks per surface, one that copies the pixels under it and blurs them on the GPU and one that draws them back (after the surface's shadow) with the brightness cap, the tint, the rim and the sheen. The frame helpers for glass windows and panels. Falls back to a flat fill if any GL step fails |
 | `src/icon.rs` | The app icon, drawn in code (not built for the browser) |

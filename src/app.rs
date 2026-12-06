@@ -262,7 +262,14 @@ pub struct App {
     glass_gl: std::sync::Arc<std::sync::Mutex<glass::GlassGl>>,
     glass_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     glass_failed_seen: bool,
-    style_glass: Option<bool>,
+    /// The system's own glass, when this run uses it (macOS 26 and later).
+    #[cfg(target_os = "macos")]
+    native: Option<crate::glass_native::NativeGlass>,
+    /// The panels with a gap around them, as of the last frame.
+    islands: Vec<(egui::Rect, egui::Margin)>,
+    /// The window's title bar is under our top strip (macOS, with the system's glass).
+    chrome: bool,
+    style_glass: Option<(bool, bool)>,
     show_appearance: bool,
     /// Where the playlist grid was drawn last frame (the top-left of track 0 at tick 0, after
     /// scrolling) and its tick width, so the glass backdrop can continue it under the panels.
@@ -275,10 +282,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open: Option<PathBuf>, glass_arg: Option<GlassPrefs>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open: Option<PathBuf>, glass_arg: Option<GlassPrefs>, native_wanted: bool) -> Self {
         let (glass_prefs, glass_forced) = load_glass_prefs(glass_arg, screenshot.is_some());
         col::set_glass(glass_prefs.enabled);
-        setup_style(&cc.egui_ctx, glass_prefs.enabled);
         let project = Project::demo();
         let shared = std::sync::Arc::new(std::sync::Mutex::new(engine::Shared::new(project.clone())));
         let audio = engine::start_audio(shared.clone(), screenshot.is_none());
@@ -381,7 +387,11 @@ impl App {
             glass_gl: Default::default(),
             glass_failed: Default::default(),
             glass_failed_seen: false,
-            style_glass: Some(glass_prefs.enabled),
+            #[cfg(target_os = "macos")]
+            native: native_wanted.then(|| native_setup(cc)).flatten(),
+            islands: Vec::new(),
+            chrome: native_wanted && cfg!(target_os = "macos"),
+            style_glass: None,
             show_appearance: false,
             pl_geom: None,
             frame: 0,
@@ -1313,7 +1323,24 @@ impl App {
         let menu_margin = egui::Margin::symmetric(6, 2);
         egui::TopBottomPanel::top("menu").exact_height(24.0).frame(glass::panel_frame(ctx, col::dark(), menu_margin, egui::Margin::ZERO)).show(ctx, |ui| {
             glass::panel_surface(ui, menu_margin, egui::Margin::ZERO, 0.0, false);
+            let chrome = self.chrome;
+            if chrome {
+                // an empty part of the strip moves the window; a double click maximises it
+                let drag = ui.interact(ui.max_rect(), ui.id().with("window_drag"), Sense::click_and_drag());
+                // only a primary-button press that began on the strip itself, with no menu or popup open
+                let menu_open = egui::Popup::is_any_open(ctx);
+                if drag.drag_started_by(egui::PointerButton::Primary) && !menu_open {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked_by(egui::PointerButton::Primary) && !menu_open {
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+            }
             ui.horizontal_centered(|ui| {
+                if chrome {
+                    ui.add_space(CHROME_INSET);
+                }
                 let (dr, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 let c = dr.center();
                 ui.painter().add(egui::Shape::convex_polygon(
@@ -1917,20 +1944,57 @@ impl App {
     fn update_glass(&mut self, ctx: &egui::Context) {
         self.glass = self.glass.sanitized();
         let on = self.glass.enabled;
+        let native = on && self.native_active();
         col::set_glass(on);
-        if self.style_glass != Some(on) {
-            self.style_glass = Some(on);
-            setup_style(ctx, on);
+        if self.style_glass != Some((on, native)) {
+            self.style_glass = Some((on, native));
+            setup_style(ctx, on, native);
         }
-        let state = glass::GlassCtx { on, look: GlassLook::at(self.glass.amount), gl: self.glass_gl.clone(), failed: self.glass_failed.clone() };
+        let state = glass::GlassCtx { on, native, look: GlassLook::at(self.glass.amount), gl: self.glass_gl.clone(), failed: self.glass_failed.clone() };
         glass::publish(ctx, &state);
         if on && self.glass_failed.load(std::sync::atomic::Ordering::Relaxed) && !self.glass_failed_seen {
             self.glass_failed_seen = true;
             ctx.request_repaint();
         }
-        let islands = glass::take_islands(ctx);
-        if on {
+        self.islands = glass::take_islands(ctx);
+        if on && !native {
+            let islands = self.islands.clone();
             self.paint_backdrop(ctx, &islands);
+        }
+    }
+
+    /// Whether this run draws its glass with the system's own (a window set up for it).
+    fn native_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Hands this frame's glass surfaces and backdrop to the system's glass views (or hides them).
+    #[cfg(target_os = "macos")]
+    fn sync_native(&mut self, ctx: &egui::Context) {
+        let on = self.glass.enabled;
+        let mut surfaces = if on { glass::take_native_surfaces(ctx) } else { Vec::new() };
+        if on && self.native.is_some() {
+            surfaces.extend(glass::popup_surfaces(ctx));
+        }
+        let look = crate::look::native_look(self.glass);
+        // the playlist copy is darkened under the system glass (but not the plain window colour)
+        let backdrop: Vec<_> = if on {
+            self.backdrop_rects(ctx.content_rect(), &self.islands)
+                .into_iter()
+                .map(|b| if b.color == col::BG { b } else { glass::NativeRect { color: widgets::shade(b.color, look.backdrop_shade), ..b } })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(n) = self.native.as_mut() {
+            n.sync(&surfaces, &backdrop, look, ctx.zoom_factor());
         }
     }
 
@@ -1949,6 +2013,7 @@ impl App {
         const WIDTH: f32 = 288.0;
         let id = egui::Id::new("Appearance");
         let mut open = self.show_appearance;
+        let native = self.native_active();
         let start = egui::pos2(ctx.content_rect().right() - WIDTH - 28.0, 100.0);
         egui::Window::new("Appearance").open(&mut open).collapsible(false).resizable(false).default_pos(start).glass(ctx).show(ctx, |ui| {
             glass::window_surface(ui, id);
@@ -1971,6 +2036,9 @@ impl App {
                 }
                 p.text(row.left_top() + vec2(0.0, 6.0), Align2::LEFT_TOP, "Clear", FontId::proportional(10.0), col::dim());
                 p.text(row.right_top() + vec2(0.0, 6.0), Align2::RIGHT_TOP, "Tinted", FontId::proportional(10.0), col::dim());
+                if native {
+                    ui.label(RichText::new("Using the system glass").size(10.0).color(col::dim()));
+                }
             });
             #[cfg(target_os = "macos")]
             ui.add_enabled(self.glass.enabled, egui::Checkbox::new(&mut self.glass.follow_system, "Follow system setting"));
@@ -1986,6 +2054,22 @@ impl App {
 
 /// The saved appearance settings, or the ones given on the command line. A run with `--glass` or
 /// `--screenshot` ignores what is saved and never writes it.
+/// Sets up the system's glass under the window, or `None` when it cannot be (no class, no AppKit
+/// handle). `BEATCRAFT_DEBUG_WINDOW_ID=1` prints the window number, for `screencapture -l`.
+#[cfg(target_os = "macos")]
+fn native_setup(cc: &eframe::CreationContext) -> Option<crate::glass_native::NativeGlass> {
+    use raw_window_handle::HasWindowHandle as _;
+    let handle = cc.window_handle().ok()?.as_raw();
+    let n = crate::glass_native::NativeGlass::new(handle)?;
+    if std::env::var_os("BEATCRAFT_DEBUG_WINDOW_ID").is_some() {
+        eprintln!("window id {}", n.window_number);
+    }
+    Some(n)
+}
+
+/// Room for the window's close, minimise and zoom buttons at the left of the top strip, in points.
+const CHROME_INSET: f32 = 72.0;
+
 fn load_glass_prefs(from_args: Option<GlassPrefs>, screenshot: bool) -> (GlassPrefs, bool) {
     if let Some(g) = from_args {
         return (g.sanitized(), true);
@@ -2124,13 +2208,32 @@ impl eframe::App for App {
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
+        #[cfg(target_os = "macos")]
+        self.sync_native(ctx);
         self.handle_screenshot(ctx);
         self.save_glass_prefs(ctx);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // the system's glass needs a window that is clear everywhere the GL view is, with holes cut
+        // where the glass is; with glass off the window is opaque as before
+        if self.native_active() && self.glass.enabled {
+            [0.0; 4]
+        } else if self.chrome {
+            // a window made transparent for the system's glass stays opaque whenever that glass is not drawing
+            egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
+        } else {
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if let (Some(gl), Ok(mut r)) = (gl, self.glass_gl.lock()) {
             r.destroy(gl);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.native = None;
         }
     }
 }
@@ -2235,7 +2338,7 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect::<String>().trim().to_string()
 }
 
-fn setup_style(ctx: &egui::Context, glass_on: bool) {
+fn setup_style(ctx: &egui::Context, glass_on: bool, native: bool) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = col::panel();
     v.window_fill = col::panel();
@@ -2256,6 +2359,12 @@ fn setup_style(ctx: &egui::Context, glass_on: bool) {
         v.window_corner_radius = egui::CornerRadius::same(glass::WINDOW_RADIUS);
         v.menu_corner_radius = egui::CornerRadius::same(10);
         v.window_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(30));
+        if native {
+            // the system's glass is the fill of popups and tooltips, so they get neither fill nor shadow
+            v.window_fill = Color32::TRANSPARENT;
+            v.popup_shadow = egui::Shadow::NONE;
+            v.window_shadow = egui::Shadow::NONE;
+        }
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = egui::CornerRadius::same(7);
         }

@@ -109,6 +109,43 @@ void main() {
 /// Finds a uniform of the program being drawn with.
 type UniformLookup<'a> = &'a dyn Fn(&str) -> Option<glow::UniformLocation>;
 
+/// A glass surface to show this frame, in egui points from the top-left of the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeSurface {
+    pub rect: Rect,
+    pub radius: f32,
+}
+
+/// A plain rounded rectangle of the backdrop, in egui points from the top-left of the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeRect {
+    pub rect: Rect,
+    pub color: Color32,
+    pub radius: f32,
+}
+
+/// Which step of a surface a paint callback does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Capture,
+    Composite,
+    /// Clears the surface's rounded rectangle to transparent, for the system glass under the view.
+    Hole,
+}
+
+const FRAG_HOLE: &str = "uniform vec2 u_center;
+uniform vec2 u_half;
+uniform float u_radius;
+out vec4 o;
+float sdbox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+void main() {
+    float d = sdbox(gl_FragCoord.xy - u_center, u_half, u_radius);
+    o = vec4(0.0, 0.0, 0.0, clamp(0.5 - d, 0.0, 1.0));
+}";
+
 struct Program {
     prog: glow::Program,
 }
@@ -197,6 +234,7 @@ impl Target {
 
 struct Gpu {
     vao: glow::VertexArray,
+    hole: Program,
     down: Program,
     blur: Program,
     composite: Program,
@@ -216,6 +254,7 @@ impl Gpu {
             down: Program::new(gl, version, FRAG_DOWN)?,
             blur: Program::new(gl, version, FRAG_BLUR)?,
             composite: Program::new(gl, version, FRAG_COMPOSITE)?,
+            hole: Program::new(gl, version, FRAG_HOLE)?,
             src: Target::new(gl, 256, 256, false)?,
             a: Target::new(gl, 64, 64, true)?,
             b: Target::new(gl, 64, 64, true)?,
@@ -243,7 +282,7 @@ impl Gpu {
 
     unsafe fn destroy(&self, gl: &glow::Context) {
         gl.delete_vertex_array(self.vao);
-        for p in [&self.down, &self.blur, &self.composite] {
+        for p in [&self.down, &self.blur, &self.composite, &self.hole] {
             gl.delete_program(p.prog);
         }
         for t in [&self.src, &self.a, &self.b] {
@@ -270,7 +309,7 @@ pub struct GlassGl {
 }
 
 impl GlassGl {
-    fn draw(&mut self, info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, s: Surface, capture: bool, failed: &AtomicBool) {
+    fn draw(&mut self, info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, s: Surface, phase: Phase, failed: &AtomicBool) {
         let gl = painter.gl().as_ref();
         if !self.tried {
             self.tried = true;
@@ -283,26 +322,45 @@ impl GlassGl {
             }
         }
         let Some(gpu) = self.gpu.as_mut() else { return };
-        if !capture && !std::mem::take(&mut self.captured) {
+        if phase == Phase::Composite && !std::mem::take(&mut self.captured) {
             return;
         }
-        if let Err(e) = unsafe { Self::render(gpu, gl, info, painter, s, capture) } {
+        if let Err(e) = unsafe { Self::render(gpu, gl, info, painter, s, phase) } {
             eprintln!("glass: falling back to flat panels: {e}");
             failed.store(true, Ordering::Relaxed);
             unsafe { gpu.destroy(gl) };
             self.gpu = None;
-        } else if capture {
+        } else if phase == Phase::Capture {
             self.captured = true;
         }
     }
 
-    unsafe fn render(gpu: &mut Gpu, gl: &glow::Context, info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, s: Surface, capture: bool) -> Result<(), String> {
+    unsafe fn render(gpu: &mut Gpu, gl: &glow::Context, info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, s: Surface, phase: Phase) -> Result<(), String> {
+        let capture = phase == Phase::Capture;
         let ppp = info.pixels_per_point;
         let [sw, sh] = info.screen_size_px;
         let (sw, sh) = (sw as f32, sh as f32);
         let to_px = |p: egui::Pos2| (p.x * ppp, sh - p.y * ppp);
         let (x_min, y_bottom) = to_px(s.rect.left_bottom());
         let (x_max, y_top) = to_px(s.rect.right_top());
+        if phase == Phase::Hole {
+            let vp = info.viewport_in_pixels();
+            gl.bind_vertex_array(Some(gpu.vao));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+            gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.enable(glow::BLEND);
+            gl.blend_func_separate(glow::ZERO, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE_MINUS_SRC_ALPHA);
+            let prog = &gpu.hole;
+            gl.use_program(Some(prog.prog));
+            let u = |name: &str| prog.uniform(gl, name);
+            gl.uniform_2_f32(u("u_center").as_ref(), (x_min + x_max) / 2.0, (y_bottom + y_top) / 2.0);
+            gl.uniform_2_f32(u("u_half").as_ref(), (x_max - x_min) / 2.0, (y_top - y_bottom) / 2.0);
+            gl.uniform_1_f32(u("u_radius").as_ref(), s.radius * ppp);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_vertex_array(None);
+            return Ok(());
+        }
         let margin = (s.look.blur_px * ppp * 2.0 + (REFRACT_BAND + 4.0) * ppp).ceil();
         let (rx0, ry0) = ((x_min - margin).max(0.0).floor(), (y_bottom - margin).max(0.0).floor());
         let (rx1, ry1) = ((x_max + margin).min(sw).ceil(), (y_top + margin).min(sh).ceil());
@@ -392,10 +450,61 @@ impl GlassGl {
     }
 }
 
+/// Clears the rounded `rect` to transparent so the window's glass view below shows through.
+fn hole(painter: &Painter, rect: Rect, radius: f32) {
+    let Some(g) = current(painter.ctx()) else { return };
+    let s = Surface { rect, radius, look: g.look };
+    let (gl, failed) = (g.gl.clone(), g.failed.clone());
+    let callback = egui_glow::CallbackFn::new(move |info, painter| {
+        if let Ok(mut r) = gl.lock() {
+            r.draw(&info, painter, s, Phase::Hole, &failed);
+        }
+    });
+    painter.add(egui::PaintCallback { rect: rect.expand(1.0), callback: Arc::new(callback) });
+}
+
+fn native_id() -> egui::Id {
+    egui::Id::new("beatcraft_glass_native")
+}
+
+/// The glass surfaces drawn this frame while the system glass is on, bottom to top by layer.
+/// Corner radius of the glass behind popup menus, combo lists and tooltips.
+const POPUP_RADIUS: f32 = 10.0;
+
+/// With the system glass on: cuts a hole (and asks for a glass view) for every open popup menu,
+/// combo list and tooltip. The holes go on a layer that paints after all windows and before the
+/// popups, so the popups' text and controls draw over the glass.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn popup_surfaces(ctx: &egui::Context) -> Vec<NativeSurface> {
+    let popups: Vec<Rect> = ctx.memory(|m| {
+        let visible = m.areas().visible_layer_ids();
+        m.layer_ids().filter(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip) && visible.contains(l)).filter_map(|l| m.area_rect(l.id)).collect()
+    });
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("glass_popup_holes")));
+    popups
+        .into_iter()
+        .map(|rect| {
+            hole(&painter, rect, POPUP_RADIUS);
+            NativeSurface { rect, radius: POPUP_RADIUS }
+        })
+        .collect()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn take_native_surfaces(ctx: &egui::Context) -> Vec<NativeSurface> {
+    let mut all = ctx.data_mut(|d| d.remove_temp::<Vec<(egui::LayerId, Rect, f32)>>(native_id())).unwrap_or_default();
+    let order = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
+    let rank = |l: &egui::LayerId| order.iter().position(|o| o == l).map_or(0, |i| i + 1);
+    all.sort_by_key(|(l, _, _)| rank(l));
+    all.into_iter().map(|(_, rect, radius)| NativeSurface { rect, radius }).collect()
+}
+
 /// What the surfaces read each frame: whether glass is on, the look, and the renderer.
 #[derive(Clone)]
 pub struct GlassCtx {
     pub on: bool,
+    /// The system's own glass is drawing the surfaces; they only cut holes.
+    pub native: bool,
     pub look: GlassLook,
     pub gl: Arc<Mutex<GlassGl>>,
     pub failed: Arc<AtomicBool>,
@@ -463,6 +572,14 @@ pub const ISLAND_RADIUS: u8 = 14;
 /// is composited over it. Does nothing while glass is off.
 pub fn surface(painter: &Painter, rect: Rect, radius: f32, shadow: Option<Shadow>) {
     let Some(g) = current(painter.ctx()) else { return };
+    if g.native {
+        if let Some(sh) = shadow {
+            painter.add(sh.as_shape(rect, CornerRadius::same(radius as u8)));
+        }
+        hole(painter, rect, radius);
+        painter.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(egui::LayerId, Rect, f32)>>(native_id()).push((painter.layer_id(), rect, radius)));
+        return;
+    }
     if g.failed.load(Ordering::Relaxed) {
         if let Some(sh) = shadow {
             painter.add(sh.as_shape(rect, CornerRadius::same(radius as u8)));
@@ -473,19 +590,19 @@ pub fn surface(painter: &Painter, rect: Rect, radius: f32, shadow: Option<Shadow
     }
     let paint_rect = rect.expand(2.0);
     let s = Surface { rect, radius, look: g.look };
-    let callback = |capture: bool| {
+    let callback = |phase: Phase| {
         let (gl, failed) = (g.gl.clone(), g.failed.clone());
         Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
             if let Ok(mut r) = gl.lock() {
-                r.draw(&info, painter, s, capture, &failed);
+                r.draw(&info, painter, s, phase, &failed);
             }
         }))
     };
-    painter.add(egui::PaintCallback { rect: paint_rect, callback: callback(true) });
+    painter.add(egui::PaintCallback { rect: paint_rect, callback: callback(Phase::Capture) });
     if let Some(sh) = shadow {
         painter.add(sh.as_shape(rect, CornerRadius::same(radius as u8)));
     }
-    painter.add(egui::PaintCallback { rect: paint_rect, callback: callback(false) });
+    painter.add(egui::PaintCallback { rect: paint_rect, callback: callback(Phase::Composite) });
 }
 
 /// The glass of a floating window: call first thing in its content closure. The surface covers the
