@@ -658,6 +658,8 @@ impl StepRect {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StepClip {
     pub rows: Vec<Vec<f32>>,
+    /// The per-step pitch, pan and shift of the same cells. A cell missing here pastes as neutral.
+    pub params: Vec<Vec<StepParams>>,
 }
 
 impl StepClip {
@@ -676,7 +678,8 @@ impl StepClip {
 pub fn copy_steps(data: &[ChannelPattern], rect: StepRect, steps: usize) -> StepClip {
     let Some(r) = rect.clipped(data.len(), steps) else { return StepClip::default() };
     let rows = (r.ch0..=r.ch1).map(|ch| (r.s0..=r.s1).map(|s| data[ch].steps.get(s).copied().unwrap_or(0.0)).collect()).collect();
-    StepClip { rows }
+    let params = (r.ch0..=r.ch1).map(|ch| (r.s0..=r.s1).map(|s| data[ch].params(s)).collect()).collect();
+    StepClip { rows, params }
 }
 
 /// Writes `clip` with its top-left cell at `at` (channel, step). Cells that fall outside the
@@ -691,28 +694,193 @@ pub fn paste_steps(data: &mut [ChannelPattern], clip: &StepClip, at: (usize, usi
     let r = whole.clipped(data.len(), steps)?;
     for ch in r.ch0..=r.ch1 {
         let row = &clip.rows[ch - ch0];
+        let prow = clip.params.get(ch - ch0);
+        let d = &mut data[ch];
         for s in r.s0..=r.s1 {
-            if let Some(cell) = data[ch].steps.get_mut(s) {
-                *cell = row.get(s - s0).copied().unwrap_or(0.0);
-            }
+            d.set(StepParam::Velocity, s, row.get(s - s0).copied().unwrap_or(0.0));
+            let p = prow.and_then(|p| p.get(s - s0)).copied().unwrap_or_default();
+            d.set(StepParam::Pitch, s, p.pitch);
+            d.set(StepParam::Pan, s, p.pan);
+            d.set(StepParam::Shift, s, p.shift);
         }
     }
     Some(r)
 }
 
-/// Turns off every step inside `rect` (clipped to the pattern).
+/// Turns off every step inside `rect` (clipped to the pattern) and puts its per-step values back
+/// to neutral.
 pub fn clear_steps(data: &mut [ChannelPattern], rect: StepRect, steps: usize) {
     let Some(r) = rect.clipped(data.len(), steps) else { return };
     for d in &mut data[r.ch0..=r.ch1] {
         for v in d.steps.iter_mut().take(r.s1 + 1).skip(r.s0) {
             *v = 0.0;
         }
+        d.reset_step_params(r.s0, r.s1);
     }
+}
+
+/// Where a page turn puts the playhead: this share of the view width in from the left edge.
+pub const FOLLOW_LEAD: f32 = 0.05;
+
+/// Follow playhead: the horizontal scroll that keeps the playhead in view.
+///
+/// `scroll` is the current scroll offset, `view_w` the visible width and `head_x` the playhead's
+/// position, all in content pixels. While the playhead is inside the view the scroll is kept, so
+/// the view does not creep every frame. When it reaches the right edge, or is left of the view
+/// (the song looped or the position jumped back), the view turns a page: the playhead lands
+/// [`FOLLOW_LEAD`] of the width in from the left edge. The result is never negative; a view with
+/// no width or a value that is not finite keeps the scroll.
+pub fn follow_scroll(scroll: f32, view_w: f32, head_x: f32) -> f32 {
+    let scroll = if scroll.is_finite() { scroll.max(0.0) } else { 0.0 };
+    if !view_w.is_finite() || !head_x.is_finite() || view_w <= 0.0 {
+        return scroll;
+    }
+    if head_x >= scroll && head_x < scroll + view_w {
+        return scroll;
+    }
+    (head_x - view_w * FOLLOW_LEAD).max(0.0)
+}
+
+/// What a view that follows the playhead (the playlist or the piano roll) looked like when it was
+/// last drawn: its horizontal scroll, visible width and content width. The next frame pages from
+/// it, and a scroll that moved without the app asking means the user scrolled by hand.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct FollowView {
+    seen: Option<(f32, f32, f32)>,
+}
+
+impl FollowView {
+    /// The scroll to ask for this frame, or None to leave the view alone. `head_x` is the
+    /// playhead in content pixels. The page never goes past the end of the content, so the scroll
+    /// area never has to clamp it (a clamp would look like a hand scroll).
+    pub fn target(&self, active: bool, head_x: f32) -> Option<f32> {
+        let (scroll, view_w, content_w) = self.seen.filter(|_| active)?;
+        let next = follow_scroll(scroll, view_w, head_x).min((content_w - view_w).max(0.0));
+        ((next - scroll).abs() > 0.5).then_some(next)
+    }
+
+    /// Records the view as drawn. Returns true when it was scrolled by hand while following: the
+    /// scroll differs from what was asked for (or kept) and the view kept its size.
+    pub fn observe(&mut self, active: bool, asked: Option<f32>, scroll: f32, view_w: f32, content_w: f32) -> bool {
+        let by_hand = match self.seen {
+            Some((prev, w, cw)) if active && w == view_w && cw == content_w => (scroll - asked.unwrap_or(prev)).abs() > 0.5,
+            _ => false,
+        };
+        self.seen = Some((scroll, view_w, content_w));
+        by_hand
+    }
+}
+
+/// Free bars the playlist draws past the end of the song (or of the last marker).
+pub const PLAYLIST_TAIL_BARS: usize = 16;
+
+/// How many bars the playlist draws: the song and every marker, plus [`PLAYLIST_TAIL_BARS`] to grow
+/// into. A marker past the song's end still gets a flag that can be reached.
+pub fn playlist_bars(song_len_ticks: u32, markers: &[Marker]) -> usize {
+    let song = song_len_ticks.div_ceil(BAR_TICKS) as usize;
+    let last_marker = markers.iter().map(|m| m.bar as usize + 1).max().unwrap_or(0);
+    song.max(last_marker) + PLAYLIST_TAIL_BARS
+}
+
+/// Where to draw flags that would overlap: `flags` are (left x, width) in drawing order, and each
+/// flag moves right past every flag drawn before it that it would cover, `gap` apart. Two markers on
+/// the same bar so sit side by side, and each can still be clicked.
+pub fn stack_flags(flags: &[(f32, f32)], gap: f32) -> Vec<f32> {
+    let mut placed: Vec<(f32, f32)> = Vec::with_capacity(flags.len());
+    for &(x, w) in flags {
+        let mut left = x;
+        while let Some(&(l, r)) = placed.iter().find(|&&(l, r)| left < r + gap && left + w + gap > l) {
+            debug_assert!(r >= l);
+            left = r + gap;
+        }
+        placed.push((left, left + w));
+    }
+    placed.into_iter().map(|(l, _)| l).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_on_the_same_bar_sit_side_by_side() {
+        // two flags at x 100, one at 300 and one at 120 (covered by the first two)
+        let lefts = stack_flags(&[(100.0, 50.0), (100.0, 40.0), (300.0, 30.0), (120.0, 20.0)], 2.0);
+        assert_eq!(lefts, [100.0, 152.0, 300.0, 194.0]);
+        // flags that don't touch stay where they are
+        assert_eq!(stack_flags(&[(0.0, 10.0), (20.0, 10.0)], 2.0), [0.0, 20.0]);
+    }
+
+    #[test]
+    fn the_playlist_is_drawn_past_its_last_marker() {
+        let m = |bar| Marker { bar, name: "M".into() };
+        assert_eq!(playlist_bars(16 * BAR_TICKS, &[]), 16 + PLAYLIST_TAIL_BARS);
+        assert_eq!(playlist_bars(16 * BAR_TICKS, &[m(3)]), 16 + PLAYLIST_TAIL_BARS);
+        assert_eq!(playlist_bars(16 * BAR_TICKS, &[m(3), m(100)]), 101 + PLAYLIST_TAIL_BARS);
+    }
+
+    #[test]
+    fn follow_keeps_the_scroll_while_the_playhead_is_in_view() {
+        assert_eq!(follow_scroll(0.0, 800.0, 0.0), 0.0, "the start of the song is in view");
+        assert_eq!(follow_scroll(0.0, 800.0, 799.0), 0.0);
+        assert_eq!(follow_scroll(400.0, 800.0, 400.0), 400.0, "the left edge itself is in view");
+        assert_eq!(follow_scroll(400.0, 800.0, 1000.0), 400.0);
+    }
+
+    #[test]
+    fn follow_turns_a_page_at_the_right_edge() {
+        // at the edge: the playhead lands 5 % of the width in from the left
+        assert_eq!(follow_scroll(0.0, 800.0, 800.0), 760.0);
+        assert_eq!(follow_scroll(760.0, 800.0, 1559.0), 760.0, "the next page holds until its own edge");
+        assert_eq!(follow_scroll(760.0, 800.0, 1560.0), 1520.0);
+        // far past the end of the view (a jump forward): straight to the playhead, not one page
+        assert_eq!(follow_scroll(0.0, 800.0, 10_000.0), 9_960.0);
+    }
+
+    #[test]
+    fn follow_goes_back_when_the_playhead_is_left_of_the_view() {
+        // the loop wrapped to the start: back to 0, never negative
+        assert_eq!(follow_scroll(1520.0, 800.0, 0.0), 0.0);
+        assert_eq!(follow_scroll(1520.0, 800.0, 20.0), 0.0);
+        assert_eq!(follow_scroll(1520.0, 800.0, 1000.0), 960.0);
+    }
+
+    #[test]
+    fn follow_ignores_bad_input() {
+        assert_eq!(follow_scroll(300.0, 0.0, 5000.0), 300.0, "a view with no width keeps its scroll");
+        assert_eq!(follow_scroll(300.0, -5.0, 5000.0), 300.0);
+        assert_eq!(follow_scroll(300.0, 800.0, f32::NAN), 300.0);
+        assert_eq!(follow_scroll(300.0, f32::INFINITY, 5000.0), 300.0);
+        assert_eq!(follow_scroll(f32::NAN, 800.0, 100.0), 0.0);
+        assert_eq!(follow_scroll(-50.0, 800.0, 100.0), 0.0, "a negative scroll is read as 0");
+    }
+
+    #[test]
+    fn follow_view_pages_only_while_active_and_stops_at_the_content_end() {
+        let mut v = FollowView::default();
+        assert_eq!(v.target(true, 5000.0), None, "nothing to page from before the first frame");
+        assert!(!v.observe(true, None, 0.0, 800.0, 2000.0));
+        assert_eq!(v.target(false, 900.0), None, "not following: the view is left alone");
+        assert_eq!(v.target(true, 400.0), None, "in view: no request");
+        assert_eq!(v.target(true, 900.0), Some(860.0));
+        // the last page stops at content end - view width, so the scroll area never clamps it
+        assert_eq!(v.target(true, 1900.0), Some(1200.0));
+    }
+
+    #[test]
+    fn follow_view_tells_a_hand_scroll_from_its_own_page_turn() {
+        let mut v = FollowView::default();
+        assert!(!v.observe(true, None, 0.0, 800.0, 2000.0));
+        assert!(!v.observe(true, Some(860.0), 860.0, 800.0, 2000.0), "the page it asked for");
+        assert!(!v.observe(true, None, 860.0, 800.0, 2000.0), "left alone");
+        assert!(v.observe(true, None, 700.0, 800.0, 2000.0), "moved without being asked");
+        assert!(v.observe(true, Some(1200.0), 1000.0, 800.0, 2000.0), "a hand scroll on a page-turn frame");
+        // a resize or zoom changes the sizes; the clamp it causes is not a hand scroll
+        assert!(!v.observe(true, None, 500.0, 900.0, 2000.0));
+        assert!(!v.observe(true, None, 300.0, 900.0, 1500.0));
+        // scrolling while not following is never reported
+        assert!(!v.observe(false, None, 0.0, 900.0, 1500.0));
+    }
 
     #[test]
     fn resized_len_never_panics_near_the_song_end() {
@@ -969,7 +1137,9 @@ mod tests {
                 for s in steps.iter_mut().take(c + 1) {
                     *s = (c + 1) as f32 * 0.1;
                 }
-                ChannelPattern { steps, notes: Vec::new() }
+                let mut d = ChannelPattern { steps, ..Default::default() };
+                d.resize_steps(8);
+                d
             })
             .collect()
     }
@@ -1042,10 +1212,28 @@ mod tests {
     }
 
     #[test]
+    fn copy_paste_and_clear_carry_the_per_step_values() {
+        let mut data = rack();
+        data[0].set(StepParam::Pitch, 0, 5.0);
+        data[0].set(StepParam::Shift, 0, 0.5);
+        let clip = copy_steps(&data, StepRect { ch0: 0, ch1: 0, s0: 0, s1: 1 }, 8);
+        paste_steps(&mut data, &clip, (2, 4), 8);
+        assert_eq!(data[2].params(4), StepParams { pitch: 5.0, pan: 0.0, shift: 0.5 });
+        assert_eq!(data[2].params(5), StepParams::default());
+        // a clip without per-step values pastes neutral ones
+        data[1].set(StepParam::Pan, 0, 0.7);
+        paste_steps(&mut data, &StepClip { rows: vec![vec![0.3]], ..Default::default() }, (1, 0), 8);
+        assert_eq!(data[1].params(0), StepParams::default());
+        clear_steps(&mut data, StepRect { ch0: 2, ch1: 2, s0: 4, s1: 4 }, 8);
+        assert_eq!(data[2].params(4), StepParams::default());
+        assert_eq!(data[0].params(0).pitch, 5.0, "outside the rectangle is kept");
+    }
+
+    #[test]
     fn paste_never_grows_a_pattern() {
         // a 16-step copy pasted into an 8-step pattern never grows it
         let mut data = rack();
-        let long = StepClip { rows: vec![vec![0.5; 16]] };
+        let long = StepClip { rows: vec![vec![0.5; 16]], ..Default::default() };
         let written = paste_steps(&mut data, &long, (0, 4), 8);
         assert_eq!(written, Some(StepRect { ch0: 0, ch1: 0, s0: 4, s1: 7 }));
         assert_eq!(data[0].steps.len(), 8);

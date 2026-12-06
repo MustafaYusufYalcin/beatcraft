@@ -31,7 +31,7 @@ text is the plain error message. JSON-RPC errors are only used for protocol prob
 
 | Tool | Input | What it does |
 |---|---|---|
-| `list_commands` | none | The 28 commands with their parameters and help text |
+| `list_commands` | none | The 43 commands with their parameters and help text |
 | `execute` | `command` (string, required), `params` (object) | Runs one command on the open project and returns its result. If the session has a file, the project is saved after the command succeeds |
 | `batch` | `steps` (array of `{command, params}`, required) | Runs the steps in order and returns an array with each result. Saves once at the end if the session has a file |
 | `inspect_project` | none | The `project.info` summary of the open project |
@@ -158,10 +158,15 @@ Once at least one root flag is given the server is confined:
   may only contain plain names, so `..` below a missing folder is refused. A refused path gives the
   tool error `automation path rejected: outside the write root <root>: <path>`.
 - The rule is applied to `open_project`, `save_project`, every autosave, the `export_wav` tool, and
-  `song.export_wav` whether sent through `execute` or as a `batch` step.
+  `song.export_wav` and `song.export_midi` (write check), and `song.import_midi` and
+  `channel.load_sample` (read check), whether sent through `execute` or as a `batch` step.
 - `open_project` on an existing file needs the read check; on a new file it needs the write check.
   If a file passes the read check but not the write check, the project opens but is not saved:
   the result has `"autosave": false` and a `note` saying so.
+- The sample files a project names are read check too: `open_project` loads a sampler channel's
+  file only when it lies inside a read root. A sample outside the roots is not read; the project
+  still opens, and that channel keeps its path, stays silent and reports the
+  `automation path rejected: …` error as its sample error (in `project.info`).
 
 Example client configuration with both flags:
 

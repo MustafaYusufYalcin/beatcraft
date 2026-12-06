@@ -191,6 +191,10 @@ impl App {
         } else {
             scroll
         };
+        // follow playhead (pattern mode): turn a page when the playhead reaches the right edge
+        let head_tick = self.pos_ticks as f32 % pat_end.max(1) as f32;
+        let follow_ask = self.follow_piano.target(self.following(false), KEYB_W + head_tick * tick_px);
+        let scroll = if let Some(x) = follow_ask { scroll.horizontal_scroll_offset(x) } else { scroll };
         let mut hscroll = 0.0;
         let out = scroll.show(ui, |ui| {
             let (rect, resp) = ui.allocate_exact_size(vec2(KEYB_W + grid_w, grid_h), Sense::click_and_drag());
@@ -585,6 +589,7 @@ impl App {
             }
         });
         hscroll += out.state.offset.x;
+        self.follow_observe(false, follow_ask, out.state.offset.x, out.inner_rect.width(), out.content_size.x);
         // velocity lane, aligned with the grid (right-drag draws a linear ramp)
         let (vr, vresp) = ui.allocate_exact_size(vec2(ui.available_width(), VEL_H), Sense::click_and_drag());
         let p = ui.painter();

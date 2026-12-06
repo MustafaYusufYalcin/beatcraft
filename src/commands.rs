@@ -17,9 +17,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "project.rename", params: "{name}", help: "Rename the project." },
     CommandSpec { id: "project.set_tempo", params: "{bpm}", help: "Set the tempo (clamped to 20..400 BPM)." },
     CommandSpec { id: "project.set_swing", params: "{amount: 0..1}", help: "Set the main swing (snapped to whole percent)." },
-    CommandSpec { id: "channel.add", params: "{kind: Kick|Snare|Clap|HiHat|OpenHat|Tom|Bass|Sub808|Lead|Pad|Pluck|Keys|Bell}", help: "Add an instrument channel; returns its index." },
+    CommandSpec { id: "channel.add", params: "{kind: Kick|Snare|Clap|HiHat|OpenHat|Tom|Bass|Sub808|Lead|Pad|Pluck|Keys|Bell|Sampler}", help: "Add an instrument channel; returns its index." },
     CommandSpec { id: "channel.remove", params: "{channel}", help: "Remove a channel." },
-    CommandSpec { id: "channel.set", params: "{channel, name?, volume?: 0..1, pan?: -1..1, pitch?: semitones, mute?, insert?: 0..125}", help: "Change a channel's settings." },
+    CommandSpec { id: "channel.set", params: "{channel, name?, volume?: 0..1, pan?: -1..1, pitch?: semitones, mute?, solo?, insert?: 0..125, root_key?: 0..127, lfo_rate?: 0.05..20 Hz, lfo_amount?: 0..1, lfo_target?: pitch|cutoff}", help: "Change a channel's settings. While any channel is soloed, only soloed channels play. lfo_amount 0 turns the LFO off; root_key needs a loaded sample." },
+    CommandSpec { id: "channel.clone", params: "{channel}", help: "Copy a channel's instrument, sound and mixer track (not its steps or notes) to just below it; returns its index." },
+    CommandSpec { id: "channel.move", params: "{channel, to}", help: "Move a channel to another position in the rack; its steps and notes move with it in every pattern." },
+    CommandSpec { id: "channel.load_sample", params: "{channel, path, root_key?: 0..127 (default 60 = C5)}", help: "Load a WAV file (PCM 8/16/24/32-bit or float, mono or stereo) and make the channel a Sampler. The project saves the path, not the audio." },
     CommandSpec { id: "pattern.add", params: "{name?}", help: "Add a pattern; returns its index." },
     CommandSpec { id: "pattern.set_steps", params: "{pattern, count: 16|32|64}", help: "Set how many steps a pattern shows." },
     CommandSpec { id: "pattern.clone", params: "{index}", help: "Copy a pattern to the end as \"<name> copy\"; returns its index." },
@@ -27,6 +30,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "pattern.remove", params: "{index}", help: "Remove a pattern and the playlist clips that use it." },
     CommandSpec { id: "step.set", params: "{pattern, channel, step, velocity?: 0..1}", help: "Light a step (velocity 0 clears it; default 0.8)." },
     CommandSpec { id: "step.fill", params: "{pattern, channel, every, offset?, velocity?}", help: "Light every Nth step, clearing the others." },
+    CommandSpec {
+        id: "step.set_param",
+        params: "{pattern, channel, param: pitch|pan|shift, value, step?, from?, to?}",
+        help: "Set a per-step value on one step or a range (default all): pitch -12..12 semitones, pan -1..1, shift 0..0.95 of a step. Clamped.",
+    },
     CommandSpec { id: "note.add", params: "{pattern, channel, key: 0..127, start_step, length_steps?, velocity?}", help: "Add a piano-roll note (60 = C5)." },
     CommandSpec { id: "note.clear", params: "{pattern, channel}", help: "Remove all notes and steps of a channel in a pattern." },
     CommandSpec { id: "clip.add", params: "{pattern, track, bar, bars?}", help: "Place a pattern on the playlist (bars counted from 0)." },
@@ -34,13 +42,36 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "clip.move", params: "{index, start?: bar, track?}", help: "Move a playlist clip to another bar and/or track." },
     CommandSpec { id: "clip.resize", params: "{index, len?: bars, offset?: bars}", help: "Change a clip's length and/or its start inside the pattern." },
     CommandSpec { id: "clip.duplicate", params: "{index, start?: bar}", help: "Copy a playlist clip (same pattern and track) to start right after it, or at bar start." },
-    CommandSpec { id: "mixer.set", params: "{insert, volume?: 0..1, pan?, mute?, solo?, lowpass?, delay?, reverb?, eq_low?, eq_mid?, eq_high?, drive?, chorus?, comp?, comp_threshold?, comp_ratio?, comp_attack?, comp_release?, comp_makeup?, stereo_sep?, route_to?, send_to?, send_amount?}", help: "Change a mixer track (0 = Master)." },
+    CommandSpec { id: "clip.set", params: "{index, muted: true|false}", help: "Mute or unmute a playlist clip; a muted clip stays in place but is silent in playback and export." },
+    CommandSpec { id: "track.set", params: "{track, mute?, solo?, name?}", help: "Mute, solo or rename a playlist track. While any track is soloed, only soloed tracks play." },
+    CommandSpec {
+        id: "automation.add",
+        params: "{track, bar, bars?: 4, target: master.volume|tempo|channel.<n>.volume|channel.<n>.pan|channel.<n>.cutoff|mixer.<n>.volume}",
+        help: "Place an automation clip on a playlist track; its curve starts flat at the target's current value. Returns its index.",
+    },
+    CommandSpec {
+        id: "automation.set_points",
+        params: "{clip, points: [{tick, value: 0..1}, ...]}",
+        help: "Replace an automation clip's curve. Ticks count from the clip's start (96 per beat, up to its length); values are linear between points.",
+    },
+    CommandSpec { id: "automation.remove", params: "{clip}", help: "Remove an automation clip." },
+    CommandSpec { id: "mixer.set", params: "{insert, volume?: 0..1, pan?, mute?, solo?, lowpass?, delay?, reverb?, eq_low?, eq_mid?, eq_high?, drive?, chorus?, comp?, comp_threshold?, comp_ratio?, comp_attack?, comp_release?, comp_makeup?, comp_sidechain?: insert|null, stereo_sep?, route_to?, send_to?, send_amount?}", help: "Change a mixer track (0 = Master)." },
     CommandSpec { id: "mixer.load_fx", params: "{insert, slot: 0..9, fx: eq|filter|drive|chorus|delay|reverb|compressor|limiter|none}", help: "Load an effect into a mixer slot." },
     CommandSpec { id: "transport.metronome", params: "{on: true|false}", help: "Turn the metronome click on or off for live playback (saved with the project)." },
     CommandSpec { id: "transport.count_in", params: "{bars: 0|1|2|4}", help: "Set the count-in before live playback: clicks for that many bars (0 = off). Not used in exports." },
     CommandSpec { id: "transport.set_loop", params: "{from_bar?, to_bar?}", help: "Set the loop range in bars (to_bar is exclusive); both absent or null clears it. The same range as the playlist ruler." },
+    CommandSpec { id: "marker.add", params: "{bar, name?}", help: "Add a named time marker at a bar (counted from 0); returns its index. Markers stay sorted by bar." },
+    CommandSpec { id: "marker.rename", params: "{index, name}", help: "Rename a time marker." },
+    CommandSpec { id: "marker.move", params: "{index, bar}", help: "Move a time marker to another bar; returns its new index." },
+    CommandSpec { id: "marker.remove", params: "{index}", help: "Remove a time marker." },
     CommandSpec { id: "song.export_wav", params: "{path, from_bar?, to_bar?, use_loop?: true|false, sample_rate?: 44100|48000, bits?: 16|24}", help: "Render the song to a stereo WAV file: the whole song (default), a range of bars or the loop range. Default 44.1 kHz, 16-bit." },
+    CommandSpec { id: "song.export_midi", params: "{path, pattern?}", help: "Write the song (or one pattern) as a type 1 Standard MIDI File at 96 PPQ: a tempo track (with tempo automation, a tempo change wherever it moves), then one track per channel. Lit steps are written as the sequencer plays them: root key plus the step's pitch (drums keep the root key) and delayed by its shift. Muted and un-soloed channels and tracks are left out; swing is not written." },
+    CommandSpec { id: "song.import_midi", params: "{path, set_tempo?: true|false}", help: "Read a type 0 or 1 MIDI file into a new pattern, adding one channel per track and MIDI channel with notes. Only notes are read; set_tempo also takes the file's first tempo." },
 ];
+
+/// The commands that read or write a file through `path`, and whether they write it. The MCP
+/// server checks these paths against its read and write roots.
+pub const PATH_COMMANDS: &[(&str, bool)] = &[("song.export_wav", true), ("song.export_midi", true), ("song.import_midi", false), ("channel.load_sample", false)];
 
 pub fn list_json() -> Value {
     Value::Array(COMMANDS.iter().map(|c| json!({"id": c.id, "params": c.params, "help": c.help})).collect())
@@ -121,6 +152,42 @@ fn export_options(p: &Project, a: &Value) -> Result<ExportOptions, String> {
     Ok(ExportOptions { range, sample_rate, bits })
 }
 
+/// An optional number that must lie in `lo..=hi`.
+fn range_param(p: &Value, key: &str, lo: f32, hi: f32) -> Result<Option<f32>, String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(x) if (x as f32) >= lo && (x as f32) <= hi => Ok(Some(x as f32)),
+            _ => Err(format!("`{key}` must be a number from {lo} to {hi}")),
+        },
+    }
+}
+
+/// The optional `root_key` of a sample: a whole number from 0 to 127.
+fn root_key_param(p: &Value) -> Result<Option<u8>, String> {
+    match p.get("root_key") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().filter(|k| *k <= 127).map(|k| Some(k as u8)).ok_or_else(|| "`root_key` must be a whole number from 0 to 127 (60 = C5)".into()),
+    }
+}
+
+fn lfo_target_of(s: &str) -> Result<LfoTarget, String> {
+    LfoTarget::ALL.iter().copied().find(|t| t.label().eq_ignore_ascii_case(s.trim())).ok_or_else(|| format!("unknown lfo_target `{s}` (pitch or cutoff)"))
+}
+
+/// What a channel's sample slot holds, for command results: `null` when it has none.
+fn sample_json(c: &Channel) -> Value {
+    match &c.sample {
+        None => Value::Null,
+        Some(s) => json!({
+            "path": s.path, "file": s.file_name(), "root_key": s.root_key, "root_name": key_name(s.root_key),
+            "loaded": s.audio.is_some(), "error": s.error,
+            "frames": s.audio.as_ref().map(|a| a.frames()), "rate": s.audio.as_ref().map(|a| a.rate),
+            "stereo": s.audio.as_ref().map(|a| a.stereo), "seconds": s.audio.as_ref().map(|a| a.seconds()),
+        }),
+    }
+}
+
 fn kind_of(s: &str) -> Result<InstKind, String> {
     let s = s.to_lowercase().replace([' ', '-', '_'], "");
     InstKind::ALL
@@ -130,20 +197,135 @@ fn kind_of(s: &str) -> Result<InstKind, String> {
         .ok_or_else(|| format!("unknown instrument `{s}`"))
 }
 
+/// The playlist tracks that differ from a new project's: renamed, muted or soloed.
+fn track_summary(p: &Project) -> Vec<Value> {
+    (0..PLAYLIST_TRACKS)
+        .filter_map(|t| {
+            let name = p.track_names.get(t).cloned().unwrap_or_default();
+            let mute = p.track_mutes.get(t).copied().unwrap_or(false);
+            let solo = p.track_solos.get(t).copied().unwrap_or(false);
+            (mute || solo || name != format!("Track {}", t + 1)).then(|| json!({"index": t, "name": name, "mute": mute, "solo": solo}))
+        })
+        .collect()
+}
+
+/// An optional boolean parameter: absent or null is `None`, anything but true or false is an error.
+fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, String> {
+    match p.get(k).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| format!("`{k}` must be true or false")),
+    }
+}
+
 pub fn info(p: &Project) -> Value {
     let bar = STEPS_PER_BAR * STEP_TICKS;
     json!({
         "name": p.name, "tempo": p.tempo, "swing": p.swing,
         "metronome": p.metronome, "count_in_bars": p.count_in_bars,
-        "channels": p.channels.iter().enumerate().map(|(i, c)| json!({"index": i, "name": c.name, "kind": format!("{:?}", c.kind), "volume": c.volume, "pan": c.pan, "mute": c.mute, "insert": c.insert})).collect::<Vec<_>>(),
+        "channels": p.channels.iter().enumerate().map(|(i, c)| {
+            let mut v = json!({"index": i, "name": c.name, "kind": format!("{:?}", c.kind), "volume": c.volume, "pan": c.pan, "mute": c.mute, "solo": c.solo, "insert": c.insert});
+            if c.sample.is_some() {
+                v["sample"] = sample_json(c);
+            }
+            v
+        }).collect::<Vec<_>>(),
         "patterns": p.patterns.iter().enumerate().map(|(i, pt)| json!({
             "index": i, "name": pt.name, "steps": pt.steps, "bars": pt.length_ticks() as f32 / bar as f32,
             "lit_steps": pt.data.iter().map(|d| d.steps.iter().filter(|v| **v > 0.0).count()).sum::<usize>(),
             "notes": pt.data.iter().map(|d| d.notes.len()).sum::<usize>(),
         })).collect::<Vec<_>>(),
-        "clips": p.clips.iter().enumerate().map(|(i, c)| json!({"index": i, "pattern": c.pattern, "track": c.track, "bar": c.start / bar, "bars": c.len as f32 / bar as f32})).collect::<Vec<_>>(),
+        "clips": p.clips.iter().enumerate().map(|(i, c)| json!({"index": i, "pattern": c.pattern, "track": c.track, "bar": c.start / bar, "bars": c.len as f32 / bar as f32, "muted": c.muted})).collect::<Vec<_>>(),
+        "markers": p.markers.iter().enumerate().map(|(i, m)| json!({"index": i, "bar": m.bar, "name": m.name})).collect::<Vec<_>>(),
+        "tracks": track_summary(p),
+        "automation_clips": p.auto_clips.iter().enumerate().map(|(i, c)| auto_clip_json(i, c)).collect::<Vec<_>>(),
         "song_bars": p.song_length_ticks() / bar,
     })
+}
+
+/// The name the commands use: `master.volume`, `tempo`, `channel.<n>.volume|pan|cutoff` or
+/// `mixer.<n>.volume|cutoff|delay|reverb`.
+fn target_id(t: AutomationTarget) -> String {
+    match t {
+        AutomationTarget::MasterVolume => "master.volume".into(),
+        AutomationTarget::Tempo => "tempo".into(),
+        AutomationTarget::MixerVolume(i) => format!("mixer.{i}.volume"),
+        AutomationTarget::MixerCutoff(i) => format!("mixer.{i}.cutoff"),
+        AutomationTarget::MixerDelay(i) => format!("mixer.{i}.delay"),
+        AutomationTarget::MixerReverb(i) => format!("mixer.{i}.reverb"),
+        AutomationTarget::ChannelVolume(i) => format!("channel.{i}.volume"),
+        AutomationTarget::ChannelPan(i) => format!("channel.{i}.pan"),
+        AutomationTarget::ChannelCutoff(i) => format!("channel.{i}.cutoff"),
+    }
+}
+
+/// Reads a target name (see [`target_id`]) and checks that its channel or mixer track exists.
+fn parse_target(text: &str, p: &Project) -> Result<AutomationTarget, String> {
+    let bad = || format!("unknown automation target `{text}` (use master.volume, tempo, channel.<n>.volume|pan|cutoff or mixer.<n>.volume|cutoff|delay|reverb)");
+    let parts: Vec<&str> = text.trim().split('.').collect();
+    let t = match parts.as_slice() {
+        ["master", "volume"] => AutomationTarget::MasterVolume,
+        ["tempo"] => AutomationTarget::Tempo,
+        [kind @ ("channel" | "mixer"), n, what] => {
+            let i: usize = n.parse().map_err(|_| bad())?;
+            match (*kind, *what) {
+                ("channel", "volume") => AutomationTarget::ChannelVolume(i),
+                ("channel", "pan") => AutomationTarget::ChannelPan(i),
+                ("channel", "cutoff") => AutomationTarget::ChannelCutoff(i),
+                ("mixer", "volume") => AutomationTarget::MixerVolume(i),
+                ("mixer", "cutoff") => AutomationTarget::MixerCutoff(i),
+                ("mixer", "delay") => AutomationTarget::MixerDelay(i),
+                ("mixer", "reverb") => AutomationTarget::MixerReverb(i),
+                _ => return Err(bad()),
+            }
+        }
+        _ => return Err(bad()),
+    };
+    if !t.exists_in(p) {
+        return Err(match t {
+            AutomationTarget::ChannelVolume(i) | AutomationTarget::ChannelPan(i) | AutomationTarget::ChannelCutoff(i) => {
+                format!("channel {i} doesn't exist (there are {})", p.channels.len())
+            }
+            _ => format!("the mixer has no track for `{text}` (tracks are 0..{})", MIXER_TRACKS - 1),
+        });
+    }
+    if !t.can_add(p) {
+        return Err(format!("`{text}`: a drum channel has no filter, so its cutoff can't be automated"));
+    }
+    Ok(t)
+}
+
+fn auto_clip_json(i: usize, c: &AutomationClip) -> Value {
+    let bar = f64::from(BAR_TICKS);
+    json!({
+        "clip": i, "track": c.track, "target": target_id(c.target),
+        "bar": f64::from(c.start) / bar, "bars": f64::from(c.len) / bar, "len_ticks": c.len, "muted": c.muted,
+        "points": c.points.iter().map(|pt| json!({"tick": pt.tick, "value": pt.value})).collect::<Vec<_>>(),
+    })
+}
+
+/// The points of `automation.set_points`: each `{tick, value}` (or `[tick, value]`), with the tick a
+/// whole number from 0 to the clip's length and the value from 0 to 1. Anything else is refused.
+fn auto_points(v: Option<&Value>, len: u32) -> Result<Vec<AutoPoint>, String> {
+    let list = v.and_then(Value::as_array).ok_or("missing `points` (a list of {tick, value})")?;
+    if list.is_empty() {
+        return Err("`points` needs at least one point".into());
+    }
+    if list.len() > MAX_AUTO_POINTS {
+        return Err(format!("a curve holds at most {MAX_AUTO_POINTS} points"));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for (k, pt) in list.iter().enumerate() {
+        let (tick, value) = match pt {
+            Value::Array(pair) if pair.len() == 2 => (&pair[0], &pair[1]),
+            Value::Object(_) => (pt.get("tick").unwrap_or(&Value::Null), pt.get("value").unwrap_or(&Value::Null)),
+            _ => return Err(format!("point {k} must be {{tick, value}}")),
+        };
+        let tick = tick.as_u64().filter(|t| *t <= u64::from(len)).ok_or_else(|| format!("point {k}: `tick` must be a whole number from 0 to the clip's length ({len})"))?;
+        let value = value.as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or_else(|| format!("point {k}: `value` must be from 0 to 1"))?;
+        out.push(AutoPoint { tick: tick as u32, value: value as f32 });
+    }
+    out.sort_by_key(|pt| pt.tick);
+    Ok(out)
 }
 
 /// Run one command against a project.
@@ -188,6 +370,17 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
         }
         "channel.set" => {
             let i = idx(a, "channel", p.channels.len(), "channel")?;
+            // Check every value before changing anything, so a refused call leaves the channel as it was.
+            let rate = range_param(a, "lfo_rate", LFO_RATE_MIN, LFO_RATE_MAX)?;
+            let amount = range_param(a, "lfo_amount", 0.0, 1.0)?;
+            let target = match a.get("lfo_target") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(lfo_target_of(v.as_str().unwrap_or_default())?),
+            };
+            let root = root_key_param(a)?;
+            if root.is_some() && p.channels[i].sample.is_none() {
+                return Err(format!("channel {i} has no sample: load one with channel.load_sample first"));
+            }
             let c = &mut p.channels[i];
             if let Some(n) = a.get("name").and_then(Value::as_str) {
                 c.name = n.to_string();
@@ -204,10 +397,53 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
             if let Some(v) = a.get("mute").and_then(Value::as_bool) {
                 c.mute = v;
             }
+            if let Some(v) = a.get("solo").and_then(Value::as_bool) {
+                c.solo = v;
+            }
             if let Some(v) = opt_num(a, "insert") {
                 c.insert = (v as usize).min(MIXER_INSERTS);
             }
-            Ok(json!({"channel": i, "name": c.name, "volume": c.volume, "pan": c.pan, "pitch": c.pitch, "mute": c.mute, "insert": c.insert}))
+            if let Some(v) = rate {
+                c.params.lfo_rate = v;
+            }
+            if let Some(v) = amount {
+                c.params.lfo_amount = v;
+            }
+            if let Some(t) = target {
+                c.params.lfo_target = t;
+            }
+            if let (Some(k), Some(s)) = (root, c.sample.as_mut()) {
+                s.root_key = k;
+            }
+            Ok(json!({"channel": i, "name": c.name, "volume": c.volume, "pan": c.pan, "pitch": c.pitch, "mute": c.mute, "solo": c.solo, "insert": c.insert,
+                "lfo": {"rate": c.params.lfo_rate, "amount": c.params.lfo_amount, "target": c.params.lfo_target.label().to_lowercase()},
+                "sample": sample_json(c)}))
+        }
+        "channel.clone" => {
+            let i = idx(a, "channel", p.channels.len(), "channel")?;
+            let n = p.clone_channel(i).ok_or_else(|| format!("channel {i} can't be cloned"))?;
+            let c = &p.channels[n];
+            Ok(json!({"channel": n, "name": c.name, "kind": format!("{:?}", c.kind), "insert": c.insert, "channels": p.channels.len()}))
+        }
+        "channel.move" => {
+            let n = p.channels.len();
+            let from = idx(a, "channel", n, "channel")?;
+            let to = idx(a, "to", n, "position")?;
+            if !p.move_channel(from, to) {
+                return Err(format!("channel {from} can't move to {to}"));
+            }
+            Ok(json!({"channel": to, "name": p.channels[to].name, "order": p.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()}))
+        }
+        "channel.load_sample" => {
+            let i = idx(a, "channel", p.channels.len(), "channel")?;
+            let path = a.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing `path`")?;
+            let root = root_key_param(a)?.unwrap_or(ROOT_KEY);
+            // keep the full path, so the project finds the file again from any folder
+            let full = std::fs::canonicalize(path).map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
+            let slot = SampleSlot::load(&full, root)?;
+            let c = &mut p.channels[i];
+            c.make_sampler(slot);
+            Ok(json!({"channel": i, "kind": "Sampler", "name": c.name, "sample": sample_json(c)}))
         }
         "pattern.add" => {
             if p.patterns.len() >= MAX_PATTERNS {
@@ -275,6 +511,42 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
             let lit: Vec<usize> = steps.iter().enumerate().filter(|(_, v)| **v > 0.0).map(|(s, _)| s).collect();
             Ok(json!({"pattern": pi, "channel": ci, "lit_steps": lit}))
         }
+        "step.set_param" => {
+            let pi = idx(a, "pattern", p.patterns.len(), "pattern")?;
+            let ci = idx(a, "channel", p.channels.len(), "channel")?;
+            let which = match a.get("param").and_then(Value::as_str) {
+                Some("pitch") => StepParam::Pitch,
+                Some("pan") => StepParam::Pan,
+                Some("shift") => StepParam::Shift,
+                Some(other) => return Err(format!("unknown param `{other}` (use pitch, pan or shift)")),
+                None => return Err("missing `param` (pitch, pan or shift)".into()),
+            };
+            let value = which.clamp(num(a, "value")? as f32);
+            let nch = p.channels.len();
+            let pat = &mut p.patterns[pi];
+            pat.ensure_channels(nch);
+            let n = pat.steps;
+            if n == 0 {
+                return Err(format!("pattern {pi} has no steps"));
+            }
+            let (from, to) = if a.get("step").is_some() {
+                let s = idx(a, "step", n, "step")?;
+                (s, s)
+            } else {
+                let from = if a.get("from").is_some() { idx(a, "from", n, "step")? } else { 0 };
+                let to = if a.get("to").is_some() { idx(a, "to", n, "step")? } else { n - 1 };
+                if from > to {
+                    return Err("`from` must not be after `to`".into());
+                }
+                (from, to)
+            };
+            let d = &mut pat.data[ci];
+            for s in from..=to {
+                d.set(which, s, value);
+            }
+            let values: Vec<f32> = (0..n).map(|s| d.get(which, s)).collect();
+            Ok(json!({"pattern": pi, "channel": ci, "param": a["param"], "from": from, "to": to, "value": value, "values": values}))
+        }
         "note.add" => {
             let pi = idx(a, "pattern", p.patterns.len(), "pattern")?;
             let ci = idx(a, "channel", p.channels.len(), "channel")?;
@@ -303,6 +575,7 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
             let d = &mut p.patterns[pi].data[ci];
             d.notes.clear();
             d.steps.iter_mut().for_each(|s| *s = 0.0);
+            d.reset_step_params(0, usize::MAX);
             Ok(json!({"pattern": pi, "channel": ci}))
         }
         "clip.add" => {
@@ -365,6 +638,68 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
             p.clips.push(copy);
             Ok(json!({"clip": p.clips.len() - 1, "track": copy.track, "bar": copy.start / bar, "song_bars": p.song_length_ticks() / bar}))
         }
+        "clip.set" => {
+            let i = idx(a, "index", p.clips.len(), "clip")?;
+            let muted = opt_bool(a, "muted")?.ok_or("missing `muted` (true or false)")?;
+            p.clips[i].muted = muted;
+            Ok(json!({"clip": i, "muted": muted}))
+        }
+        "track.set" => {
+            let t = idx(a, "track", PLAYLIST_TRACKS, "track")?;
+            // Check everything before changing anything, so a bad value leaves the track as it was.
+            let mute = opt_bool(a, "mute")?;
+            let solo = opt_bool(a, "solo")?;
+            let name = match a.get("name").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let n = v.as_str().ok_or("`name` must be text")?.trim();
+                    if n.is_empty() {
+                        return Err("the track name can't be empty".into());
+                    }
+                    Some(n.to_string())
+                }
+            };
+            if mute.is_none() && solo.is_none() && name.is_none() {
+                return Err("track.set needs `mute`, `solo` or `name`".into());
+            }
+            p.ensure_tracks();
+            if let Some(v) = mute {
+                p.track_mutes[t] = v;
+            }
+            if let Some(v) = solo {
+                p.track_solos[t] = v;
+            }
+            if let Some(n) = name {
+                p.track_names[t] = n;
+            }
+            Ok(json!({"track": t, "name": p.track_names[t], "mute": p.track_mutes[t], "solo": p.track_solos[t]}))
+        }
+        "automation.add" => {
+            let track = idx(a, "track", PLAYLIST_TRACKS, "track")?;
+            let start = bar_param(a.get("bar").ok_or("missing `bar`")?, "bar")?;
+            let bars = match a.get("bars").filter(|v| !v.is_null()) {
+                None => 4.0,
+                Some(v) => v.as_f64().filter(|b| *b > 0.0).ok_or("`bars` must be a number above 0")?,
+            };
+            let target = parse_target(a.get("target").and_then(Value::as_str).ok_or("missing `target`")?, p)?;
+            let (start, len) = (f64::from(start * BAR_TICKS), (bars * bar as f64).floor().max(1.0));
+            check_fits(start, len)?;
+            let value = target.current_unit(p);
+            p.auto_clips.push(AutomationClip::flat(track, start as u32, len as u32, target, value));
+            let i = p.auto_clips.len() - 1;
+            Ok(json!({"clip": i, "target": target_id(target), "value": value, "len_ticks": len as u32, "song_bars": p.song_length_ticks() / bar}))
+        }
+        "automation.set_points" => {
+            let i = idx(a, "clip", p.auto_clips.len(), "automation clip")?;
+            let points = auto_points(a.get("points"), p.auto_clips[i].len)?;
+            p.auto_clips[i].points = points;
+            Ok(auto_clip_json(i, &p.auto_clips[i]))
+        }
+        "automation.remove" => {
+            let i = idx(a, "clip", p.auto_clips.len(), "automation clip")?;
+            p.auto_clips.remove(i);
+            Ok(json!({"automation_clips": p.auto_clips.len()}))
+        }
         "mixer.set" => {
             let i = idx(a, "insert", MIXER_TRACKS, "mixer track")?;
             // Range-check the compressor settings before anything changes, so a bad value leaves the track as it was.
@@ -390,7 +725,51 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
                     }
                 }
             }
+            // The links as they will be after this call, so a sidechain is checked against the requested route and send too.
+            let mut links = p.mixer.clone();
+            if (1..=MIXER_INSERTS).contains(&i) {
+                if let Some(v) = opt_num(a, "route_to") {
+                    let dst = (v as i64).clamp(0, MIXER_INSERTS as i64) as usize;
+                    if dst != i {
+                        links[i].route_to = dst;
+                    }
+                }
+                match a.get("send_to") {
+                    Some(Value::Null) => links[i].send_to = None,
+                    Some(v) => {
+                        if let Some(d) = v.as_f64().map(|d| d as i64) {
+                            if d > 0 && d <= MIXER_INSERTS as i64 && d as usize != i {
+                                links[i].send_to = Some(d as usize);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // The compressor's sidechain source: an insert or null. A bad or looping source is refused up front.
+            let sidechain = match a.get("comp_sidechain") {
+                Some(Value::Null) => Some(None),
+                Some(v) => match v.as_f64() {
+                    Some(src) => {
+                        let src = src.trunc(); // a fractional index is cut down, as everywhere
+                        let ok_index = src >= 1.0 && src <= MIXER_INSERTS as f64 && src as usize != i;
+                        if !(1..=MIXER_INSERTS).contains(&i) || !ok_index {
+                            return Err(format!("comp_sidechain must be another insert from 1 to {MIXER_INSERTS}, on an insert from 1 to {MIXER_INSERTS}"));
+                        }
+                        let src = src as usize;
+                        if !sidechain_allowed(&links, i, src) {
+                            return Err(format!("keying track {i} from track {src} would make a loop"));
+                        }
+                        Some(Some(src))
+                    }
+                    None => return Err("`comp_sidechain` must be an insert number or null".into()),
+                },
+                None => None,
+            };
             let m = &mut p.mixer[i];
+            if let Some(sc) = sidechain {
+                m.comp_sidechain = sc;
+            }
             if let Some(v) = opt_num(a, "comp") {
                 m.compressor = Some(Compressor::from_legacy_amount((v as f32).clamp(0.0, 1.0)));
             }
@@ -451,7 +830,9 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
             }
             p.sanitize();
             let m = &p.mixer[i];
-            Ok(json!({"insert": i, "name": m.name, "volume_db": fader_db(m.volume), "pan": m.pan, "mute": m.mute, "solo": m.solo, "route_to": m.route_to, "send_to": m.send_to}))
+            Ok(
+                json!({"insert": i, "name": m.name, "volume_db": fader_db(m.volume), "pan": m.pan, "mute": m.mute, "solo": m.solo, "route_to": m.route_to, "send_to": m.send_to, "comp_sidechain": m.comp_sidechain}),
+            )
         }
         "mixer.load_fx" => {
             let i = idx(a, "insert", MIXER_TRACKS, "mixer track")?;
@@ -498,6 +879,32 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
             p.loop_range = bars.map(|(f, t)| (f * BAR_TICKS, t * BAR_TICKS));
             Ok(json!({"from_bar": bars.map(|b| b.0), "to_bar": bars.map(|b| b.1)}))
         }
+        "marker.add" => {
+            let b = bar_param(a.get("bar").ok_or("missing `bar`")?, "bar")?.min(MAX_SONG_BARS - 1);
+            let name = match a.get("name").filter(|v| !v.is_null()) {
+                None => p.next_marker_name(),
+                Some(v) => clean_marker_name(v.as_str().ok_or("`name` must be text")?).ok_or("the marker name can't be empty")?,
+            };
+            let i = p.add_marker(b, name).ok_or_else(|| format!("a project holds at most {MAX_MARKERS} markers"))?;
+            Ok(json!({"marker": i, "bar": p.markers[i].bar, "name": p.markers[i].name, "markers": p.markers.len()}))
+        }
+        "marker.rename" => {
+            let i = idx(a, "index", p.markers.len(), "marker")?;
+            let name = clean_marker_name(a.get("name").and_then(Value::as_str).ok_or("missing `name`")?).ok_or("the marker name can't be empty")?;
+            p.markers[i].name = name;
+            Ok(json!({"marker": i, "bar": p.markers[i].bar, "name": p.markers[i].name}))
+        }
+        "marker.move" => {
+            let i = idx(a, "index", p.markers.len(), "marker")?;
+            let b = bar_param(a.get("bar").ok_or("missing `bar`")?, "bar")?;
+            let j = p.move_marker(i, b).ok_or_else(|| format!("marker {i} doesn't exist"))?;
+            Ok(json!({"marker": j, "bar": p.markers[j].bar, "name": p.markers[j].name}))
+        }
+        "marker.remove" => {
+            let i = idx(a, "index", p.markers.len(), "marker")?;
+            let m = p.markers.remove(i);
+            Ok(json!({"removed": m.name, "markers": p.markers.len()}))
+        }
         "song.export_wav" => {
             let path = a.get("path").and_then(Value::as_str).ok_or("missing `path`")?;
             if p.clips.is_empty() {
@@ -516,6 +923,34 @@ pub fn run(p: &mut Project, id: &str, params: &Value) -> Result<Value, String> {
                 "to_bar": f64::from(to) / bar,
                 "sample_rate": opts.sample_rate,
                 "bits": opts.bits,
+            }))
+        }
+        "song.export_midi" => {
+            let path = a.get("path").and_then(Value::as_str).ok_or("missing `path`")?;
+            let pattern = match a.get("pattern").filter(|v| !v.is_null()) {
+                None => None,
+                Some(_) => Some(idx(a, "pattern", p.patterns.len(), "pattern")?),
+            };
+            let bytes = crate::midi::export_bytes(p, pattern)?;
+            std::fs::write(path, &bytes).map_err(|e| format!("could not write {path}: {e}"))?;
+            Ok(json!({"path": path, "pattern": pattern, "tracks": p.channels.len() + 1, "ppq": PPQ, "bytes": bytes.len()}))
+        }
+        "song.import_midi" => {
+            let path = a.get("path").and_then(Value::as_str).ok_or("missing `path`")?;
+            let set_tempo = match a.get("set_tempo").filter(|v| !v.is_null()) {
+                None => false,
+                Some(v) => v.as_bool().ok_or("`set_tempo` must be true or false")?,
+            };
+            let len = std::fs::metadata(path).map_err(|e| format!("could not read {path}: {e}"))?.len();
+            if len > crate::midi::MAX_FILE_BYTES as u64 {
+                return Err(format!("{path} is larger than {} MB", crate::midi::MAX_FILE_BYTES / (1024 * 1024)));
+            }
+            let bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
+            let r = crate::midi::import_bytes(p, &bytes, set_tempo)?;
+            Ok(json!({
+                "pattern": r.pattern, "name": p.patterns[r.pattern].name, "channels": r.channels, "notes": r.notes,
+                "division": r.division, "file_tempo": r.file_tempo, "tempo": p.tempo, "tempo_set": r.tempo_set,
+                "pattern_bars": p.patterns[r.pattern].length_ticks() as f32 / bar as f32,
             }))
         }
         _ => Err(format!("unknown command `{id}` (list them with `list`)")),
@@ -542,10 +977,133 @@ mod tests {
     }
 
     #[test]
-    fn only_export_takes_a_path() {
-        for c in COMMANDS.iter().filter(|c| c.id != "song.export_wav") {
-            assert!(!c.params.contains("path"), "{} takes a path: add it to the MCP file-access check", c.id);
+    fn channel_set_refused_changes_nothing() {
+        let mut p = Project::demo();
+        let before = serde_json::to_value(&p.channels[1]).unwrap();
+        run_err(&mut p, "channel.set", json!({"channel": 1, "volume": 0.1, "name": "X", "mute": true, "lfo_rate": 99}));
+        run_err(&mut p, "channel.set", json!({"channel": 1, "pan": -1, "solo": true, "root_key": 40}));
+        run_err(&mut p, "channel.set", json!({"channel": 1, "pitch": 5, "insert": 3, "lfo_target": "wobble"}));
+        assert_eq!(serde_json::to_value(&p.channels[1]).unwrap(), before);
+    }
+
+    #[test]
+    fn only_listed_commands_take_a_path() {
+        for c in COMMANDS {
+            let listed = PATH_COMMANDS.iter().any(|(id, _)| *id == c.id);
+            assert_eq!(c.params.contains("path"), listed, "{}: list it in PATH_COMMANDS for the MCP file-access check", c.id);
         }
+    }
+
+    /// Upward zero crossings in `frames` frames of the left side of a render, from `from`.
+    fn crossings(pcm: &[f32], from: usize, frames: usize) -> usize {
+        let mut prev = 0.0f32;
+        let mut n = 0;
+        for f in from..from + frames {
+            let x = pcm[f * 2];
+            if prev < 0.0 && x >= 0.0 {
+                n += 1;
+            }
+            prev = x;
+        }
+        n
+    }
+
+    /// A project whose channel 0 is a sampler playing `wav`, with one note of `key` at bar 0.
+    fn sampler_song(wav: &std::path::Path, key: u8) -> Project {
+        let mut p = Project::empty();
+        run_ok(&mut p, "channel.load_sample", json!({"channel": 0, "path": wav.to_str().unwrap()}));
+        run_ok(&mut p, "note.add", json!({"pattern": 0, "channel": 0, "key": key, "start_step": 0, "length_steps": 16}));
+        run_ok(&mut p, "clip.add", json!({"pattern": 0, "track": 0, "bar": 0}));
+        p
+    }
+
+    #[test]
+    fn load_sample_plays_the_file_and_resamples_by_key() {
+        let wav = temp_path("sine441.wav");
+        crate::sample::tests::write_sine(&wav, 441.0, 44100, 1.0, 1, 16, false);
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "channel.load_sample", json!({"channel": 0, "path": wav.to_str().unwrap()}));
+        assert_eq!(r["kind"], json!("Sampler"));
+        assert_eq!(r["sample"]["root_key"], json!(60));
+        assert_eq!(r["sample"]["root_name"], json!("C5"));
+        assert_eq!(r["sample"]["loaded"], json!(true));
+        assert_eq!(r["sample"]["frames"], json!(44100));
+        assert_eq!(p.channels[0].kind, InstKind::Sampler);
+        assert!(p.channels[0].name.contains("sine441"), "{}", p.channels[0].name);
+
+        let quarter = 44100 / 4;
+        let root = crate::engine::render_song(&sampler_song(&wav, 60));
+        let peak = root.pcm[..44100 * 2].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.05, "the sampler is silent: peak {peak}");
+        let up = crate::engine::render_song(&sampler_song(&wav, 72));
+        let (a, b) = (crossings(&root.pcm, 1000, quarter), crossings(&up.pcm, 1000, quarter));
+        assert!((a as i32 - 110).abs() <= 2, "C5 plays the file at its own pitch (441 Hz): {a} crossings in 0.25 s");
+        assert!((b as f32 / a as f32 - 2.0).abs() < 0.05, "an octave up doubles the pitch: {a} -> {b}");
+        // the root key moves the pitch: root 72 plays key 72 at the file's pitch
+        let mut moved = sampler_song(&wav, 72);
+        run_ok(&mut moved, "channel.set", json!({"channel": 0, "root_key": 72}));
+        let c = crossings(&crate::engine::render_song(&moved).pcm, 1000, quarter);
+        assert!((c as i32 - a as i32).abs() <= 2, "{a} vs {c}");
+        std::fs::remove_file(&wav).unwrap();
+    }
+
+    #[test]
+    fn load_sample_refuses_bad_input_and_leaves_the_channel_alone() {
+        let mut p = Project::empty();
+        let before = p.channels[0].clone();
+        let e = run_err(&mut p, "channel.load_sample", json!({"channel": 0, "path": temp_path("no-such-file.wav").to_str().unwrap()}));
+        assert!(e.contains("not found"), "{e}");
+        assert!(run_err(&mut p, "channel.load_sample", json!({"channel": 0})).contains("path"));
+        assert!(run_err(&mut p, "channel.load_sample", json!({"channel": 9, "path": "x.wav"})).contains("doesn't exist"));
+        let junk = temp_path("junk-sample.wav");
+        std::fs::write(&junk, b"RIFF nonsense").unwrap();
+        assert!(run_err(&mut p, "channel.load_sample", json!({"channel": 0, "path": junk.to_str().unwrap()})).contains("not a WAV"));
+        assert!(run_err(&mut p, "channel.load_sample", json!({"channel": 0, "path": junk.to_str().unwrap(), "root_key": 200})).contains("root_key"));
+        std::fs::remove_file(&junk).unwrap();
+        assert_eq!(p.channels[0], before);
+    }
+
+    #[test]
+    fn a_saved_sampler_keeps_the_path_and_opens_without_its_file() {
+        let wav = temp_path("reopen.wav");
+        crate::sample::tests::write_sine(&wav, 300.0, 22050, 0.3, 2, 24, false);
+        let mut p = sampler_song(&wav, 64);
+        run_ok(&mut p, "channel.set", json!({"channel": 0, "root_key": 62}));
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains("reopen.wav") && text.contains("\"root_key\":62"));
+        assert!(text.len() < 200_000, "the audio is not saved in the project: {} bytes", text.len());
+        let back = Project::from_json(&text).unwrap();
+        let slot = back.channels[0].sample.as_ref().unwrap();
+        assert!(slot.audio.as_ref().is_some_and(|a| a.stereo && a.rate == 22050), "{:?}", slot.error);
+        assert_eq!(back, p);
+        // without the file the project still opens; the channel is silent and says why
+        std::fs::remove_file(&wav).unwrap();
+        let mut gone = Project::from_json(&text).unwrap();
+        let slot = gone.channels[0].sample.as_ref().unwrap();
+        assert!(slot.audio.is_none() && slot.error.as_deref().is_some_and(|e| e.contains("not found")), "{:?}", slot.error);
+        assert_eq!(info(&gone)["channels"][0]["sample"]["loaded"], json!(false));
+        let song = crate::engine::render_song(&gone);
+        assert!(song.pcm.iter().all(|v| *v == 0.0), "a sampler without its file is silent");
+        run_ok(&mut gone, "project.info", json!({}));
+    }
+
+    #[test]
+    fn channel_set_changes_the_lfo_and_refuses_bad_values() {
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "channel.set", json!({"channel": 1, "lfo_rate": 3.5, "lfo_amount": 0.25, "lfo_target": "Cutoff"}));
+        assert_eq!(r["lfo"], json!({"rate": 3.5, "amount": 0.25, "target": "cutoff"}));
+        let q = p.channels[1].params;
+        assert_eq!((q.lfo_rate, q.lfo_amount, q.lfo_target), (3.5, 0.25, LfoTarget::Cutoff));
+        for bad in [json!({"lfo_rate": 99}), json!({"lfo_amount": -1}), json!({"lfo_target": "wobble"}), json!({"lfo_amount": "lots"})] {
+            let mut a = bad.clone();
+            a["channel"] = json!(1);
+            let e = run_err(&mut p, "channel.set", a);
+            assert!(e.contains("lfo"), "{bad}: {e}");
+        }
+        assert_eq!(p.channels[1].params, q, "a refused change leaves the LFO alone");
+        assert!(run_err(&mut p, "channel.set", json!({"channel": 1, "root_key": 60})).contains("no sample"));
+        run_ok(&mut p, "channel.add", json!({"kind": "sampler"}));
+        assert_eq!(p.channels.last().unwrap().kind, InstKind::Sampler);
     }
 
     #[test]
@@ -651,6 +1209,34 @@ mod tests {
         assert!(run_err(&mut p, "step.set", json!({"pattern": 0, "channel": 0, "step": 16})).contains("doesn't exist"));
         let r = run_ok(&mut p, "step.fill", json!({"pattern": 0, "channel": 1, "every": 4, "offset": 2}));
         assert_eq!(r["lit_steps"], json!([2, 6, 10, 14]));
+    }
+
+    #[test]
+    fn step_set_param_command() {
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "pitch", "value": 5, "step": 2}));
+        assert_eq!((&r["from"], &r["to"], &r["values"][2], &r["values"][3]), (&json!(2), &json!(2), &json!(5.0), &json!(0.0)));
+        // a range, and out-of-range values clamped like step.set's velocity
+        run_ok(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "pan", "value": -4, "from": 4, "to": 7}));
+        assert!((4..=7).all(|s| p.patterns[0].data[1].step_pan[s] == -1.0));
+        assert_eq!(p.patterns[0].data[1].step_pan[8], 0.0);
+        let r = run_ok(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "shift", "value": 3}));
+        assert_eq!((&r["from"], &r["to"]), (&json!(0), &json!(15)), "no step or range means every step");
+        assert!(p.patterns[0].data[1].step_shift.iter().all(|&v| v == STEP_SHIFT_MAX));
+        let r = run_ok(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "pitch", "value": -40.2, "step": 0}));
+        assert_eq!(r["value"], json!(-12.0));
+        // errors change nothing
+        let before = p.clone();
+        assert!(run_err(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "volume", "value": 1})).contains("unknown param"));
+        assert!(run_err(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "value": 1})).contains("missing `param`"));
+        assert!(run_err(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "pan"})).contains("`value`"));
+        assert!(run_err(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "pan", "value": 0, "step": 16})).contains("doesn't exist"));
+        assert!(run_err(&mut p, "step.set_param", json!({"pattern": 0, "channel": 1, "param": "pan", "value": 0, "from": 9, "to": 3})).contains("after"));
+        assert!(run_err(&mut p, "step.set_param", json!({"pattern": 0, "channel": 9, "param": "pan", "value": 0})).contains("doesn't exist"));
+        assert_eq!(p, before);
+        // note.clear puts the per-step values back to neutral
+        run_ok(&mut p, "note.clear", json!({"pattern": 0, "channel": 1}));
+        assert!((0..16).all(|s| p.patterns[0].data[1].params(s) == StepParams::default()));
     }
 
     #[test]
@@ -803,6 +1389,142 @@ mod tests {
         assert!(run_err(&mut full, "pattern.clone", json!({"index": 0})).contains("at most"));
     }
 
+    /// An empty project whose pattern 0 has the kick (channel 0) on step 0 and the hat (channel 2)
+    /// on step 8, placed once on track 0. Pattern 1 holds the clap (channel 1) alone.
+    fn two_sound_song() -> Project {
+        let mut p = Project::empty();
+        p.patterns[0].data[0].steps[0] = 1.0;
+        p.patterns[0].data[2].steps[8] = 1.0;
+        run_ok(&mut p, "pattern.add", json!({}));
+        p.patterns[1].data[1].steps[4] = 1.0;
+        run_ok(&mut p, "clip.add", json!({"pattern": 0, "track": 0, "bar": 0}));
+        p
+    }
+
+    fn pcm(p: &Project) -> Vec<f32> {
+        crate::engine::render_song(p).pcm
+    }
+
+    fn silent(v: &[f32]) -> bool {
+        v.iter().all(|s| s.abs() < 1e-6)
+    }
+
+    #[test]
+    fn channel_solo_plays_only_soloed_channels() {
+        let mut p = two_sound_song();
+        let both = pcm(&p);
+        let mut kick_only = p.clone();
+        kick_only.channels[2].mute = true;
+        let kick_only = pcm(&kick_only);
+        let r = run_ok(&mut p, "channel.set", json!({"channel": 0, "solo": true}));
+        assert_eq!(r["solo"], json!(true));
+        let soloed = pcm(&p);
+        assert_eq!(soloed, kick_only, "a solo on the kick sounds like muting the hat");
+        assert_ne!(soloed, both);
+        assert!(!silent(&soloed));
+        // A soloed channel that is also muted stays silent; the others stay out while it is soloed.
+        run_ok(&mut p, "channel.set", json!({"channel": 0, "mute": true}));
+        assert!(silent(&pcm(&p)));
+        // Two solos play both; clearing them plays everything again.
+        run_ok(&mut p, "channel.set", json!({"channel": 0, "mute": false}));
+        run_ok(&mut p, "channel.set", json!({"channel": 2, "solo": true}));
+        assert_eq!(pcm(&p), both);
+        run_ok(&mut p, "channel.set", json!({"channel": 0, "solo": false}));
+        run_ok(&mut p, "channel.set", json!({"channel": 2, "solo": false}));
+        assert_eq!(pcm(&p), both);
+        assert_eq!(info(&p)["channels"][0]["solo"], json!(false));
+        assert!(run_err(&mut p, "channel.set", json!({"channel": 9, "solo": true})).contains("doesn't exist"));
+    }
+
+    #[test]
+    fn channel_clone_copies_settings_without_notes() {
+        let mut p = two_sound_song();
+        run_ok(&mut p, "channel.set", json!({"channel": 0, "volume": 0.5, "pan": -0.4, "pitch": 3, "insert": 7, "solo": true}));
+        p.channels[0].params.cutoff = 0.33;
+        p.patterns[0].data[0].notes.push(Note { key: 60, start: 0, len: STEP_TICKS, vel: 0.8, muted: false });
+        let r = run_ok(&mut p, "channel.clone", json!({"channel": 0}));
+        assert_eq!((r["channel"].clone(), r["name"].clone(), r["insert"].clone(), r["channels"].clone()), (json!(1), json!("Kick copy"), json!(7), json!(5)));
+        let (src, copy) = (&p.channels[0], &p.channels[1]);
+        assert_eq!((copy.kind, copy.volume, copy.pan, copy.pitch, copy.insert, copy.params), (src.kind, src.volume, src.pan, src.pitch, src.insert, src.params));
+        assert!(!copy.solo, "the copy is not soloed");
+        for pat in &p.patterns {
+            assert_eq!(pat.data.len(), p.channels.len());
+            assert!(pat.data[1].notes.is_empty() && pat.data[1].steps.iter().all(|v| *v == 0.0), "the copy has no steps or notes");
+        }
+        // The rows below moved down with their channels.
+        assert_eq!((p.channels[3].name.as_str(), p.patterns[0].data[3].steps[8]), ("Hat", 1.0));
+        assert_eq!(p.patterns[0].data[0].notes.len(), 1, "the original keeps its notes");
+        assert!(run_err(&mut p, "channel.clone", json!({"channel": 5})).contains("doesn't exist"));
+        assert!(run_err(&mut p, "channel.clone", json!({})).contains("missing number"));
+    }
+
+    #[test]
+    fn channel_move_keeps_notes_with_their_channel() {
+        let mut p = two_sound_song();
+        p.patterns[1].data[2].notes.push(Note { key: 72, start: 0, len: STEP_TICKS, vel: 0.7, muted: false });
+        let before = pcm(&p);
+        let r = run_ok(&mut p, "channel.move", json!({"channel": 2, "to": 0}));
+        assert_eq!(r["order"], json!(["Hat", "Kick", "Clap", "Snare"]));
+        assert_eq!(r["channel"], json!(0));
+        assert_eq!(p.patterns[0].data[0].steps[8], 1.0, "the hat's step went with it");
+        assert_eq!(p.patterns[0].data[1].steps[0], 1.0, "the kick's step went with it");
+        assert_eq!(p.patterns[1].data[0].notes[0].key, 72, "the hat's notes in another pattern went with it");
+        assert_eq!(p.patterns[1].data[2].steps[4], 1.0, "the clap's step went with it");
+        assert_eq!(pcm(&p), before, "moving a channel doesn't change the sound");
+        run_ok(&mut p, "channel.move", json!({"channel": 0, "to": 3}));
+        assert_eq!(p.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Kick", "Clap", "Snare", "Hat"]);
+        assert!(run_err(&mut p, "channel.move", json!({"channel": 0, "to": 4})).contains("position 4 doesn't exist"));
+        assert!(run_err(&mut p, "channel.move", json!({"channel": 0})).contains("missing number `to`"));
+        assert_eq!(p.channels[0].name, "Kick", "a refused move changes nothing");
+    }
+
+    #[test]
+    fn muted_clip_is_silent_in_export() {
+        let mut p = two_sound_song();
+        let r = run_ok(&mut p, "clip.set", json!({"index": 0, "muted": true}));
+        assert_eq!(r, json!({"clip": 0, "muted": true}));
+        assert_eq!(info(&p)["clips"][0]["muted"], json!(true));
+        let path = temp_path("muted-clip.wav");
+        let ps = path.to_str().unwrap();
+        run_ok(&mut p, "song.export_wav", json!({"path": ps}));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 44 && bytes[44..].iter().all(|b| *b == 0), "a muted clip writes only silence");
+        run_ok(&mut p, "clip.set", json!({"index": 0, "muted": false}));
+        run_ok(&mut p, "song.export_wav", json!({"path": ps}));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(bytes[44..].iter().any(|b| *b != 0), "unmuted, the clip sounds again");
+        assert!(run_err(&mut p, "clip.set", json!({"index": 0})).contains("missing `muted`"));
+        assert!(run_err(&mut p, "clip.set", json!({"index": 0, "muted": "yes"})).contains("true or false"));
+        assert!(run_err(&mut p, "clip.set", json!({"index": 3, "muted": true})).contains("clip 3 doesn't exist"));
+    }
+
+    #[test]
+    fn track_mute_solo_and_name() {
+        let mut p = two_sound_song();
+        run_ok(&mut p, "clip.add", json!({"pattern": 1, "track": 1, "bar": 0}));
+        let both = pcm(&p);
+        let mut track0_only = p.clone();
+        track0_only.clips.truncate(1);
+        let track0_only = pcm(&track0_only);
+        let r = run_ok(&mut p, "track.set", json!({"track": 0, "solo": true, "name": "  Drums "}));
+        assert_eq!(r, json!({"track": 0, "name": "Drums", "mute": false, "solo": true}));
+        assert_eq!(pcm(&p), track0_only, "only the soloed track plays");
+        run_ok(&mut p, "track.set", json!({"track": 0, "mute": true}));
+        assert!(silent(&pcm(&p)), "a muted soloed track is silent and keeps the others out");
+        run_ok(&mut p, "track.set", json!({"track": 0, "mute": false, "solo": false}));
+        assert_eq!(pcm(&p), both);
+        run_ok(&mut p, "track.set", json!({"track": 1, "mute": true}));
+        assert_eq!(pcm(&p), track0_only, "a muted track is left out");
+        assert_eq!(info(&p)["tracks"], json!([{"index": 0, "name": "Drums", "mute": false, "solo": false}, {"index": 1, "name": "Track 2", "mute": true, "solo": false}]));
+        // Errors change nothing.
+        assert!(run_err(&mut p, "track.set", json!({"track": 0})).contains("needs `mute`, `solo` or `name`"));
+        assert!(run_err(&mut p, "track.set", json!({"track": 0, "solo": true, "name": " "})).contains("can't be empty"));
+        assert!(run_err(&mut p, "track.set", json!({"track": 0, "mute": 1})).contains("true or false"));
+        assert!(run_err(&mut p, "track.set", json!({"track": 500, "mute": true})).contains("track 500 doesn't exist"));
+        assert!(!p.track_solos[0], "the refused solo was not applied");
+    }
+
     #[test]
     fn mixer_commands() {
         let mut p = Project::empty();
@@ -843,6 +1565,46 @@ mod tests {
         assert_eq!(p.mixer[2].route_to, 0);
         assert!(run_err(&mut p, "mixer.set", json!({"insert": 2, "send_to": 1})).contains("would make a loop"));
         assert_eq!(p.mixer[2].send_to, None);
+    }
+
+    #[test]
+    fn mixer_compressor_sidechain() {
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "mixer.set", json!({"insert": 2, "comp_sidechain": 1.9}));
+        assert_eq!(r["comp_sidechain"], json!(1));
+        assert_eq!(p.mixer[2].comp_sidechain, Some(1));
+        // A choice that closes a loop is refused and changes nothing: through the sidechain itself,
+        // through OUT, and through SEND.
+        assert!(run_err(&mut p, "mixer.set", json!({"insert": 1, "comp_sidechain": 2, "volume": 0.1})).contains("would make a loop"));
+        assert_eq!((p.mixer[1].comp_sidechain, p.mixer[1].volume), (None, FADER_UNITY));
+        assert!(run_err(&mut p, "mixer.set", json!({"insert": 2, "route_to": 1})).contains("would make a loop"));
+        run_ok(&mut p, "mixer.set", json!({"insert": 3, "send_to": 1}));
+        assert!(run_err(&mut p, "mixer.set", json!({"insert": 3, "comp_sidechain": 2})).contains("would make a loop"));
+        // Itself, Master, Current and out-of-range sources are errors.
+        for (ins, src) in [(2, 2), (0, 1), (MIXER_TRACKS - 1, 1), (2, 0), (2, MIXER_TRACKS - 1), (2, 999)] {
+            assert!(run_err(&mut p, "mixer.set", json!({"insert": ins, "comp_sidechain": src})).contains("comp_sidechain"), "{ins} <- {src}");
+        }
+        assert_eq!(p.mixer[2].comp_sidechain, Some(1));
+        // null clears it; a call without it leaves it alone.
+        run_ok(&mut p, "mixer.set", json!({"insert": 2, "volume": 0.5}));
+        assert_eq!(p.mixer[2].comp_sidechain, Some(1));
+        let r = run_ok(&mut p, "mixer.set", json!({"insert": 2, "comp_sidechain": null}));
+        assert_eq!(r["comp_sidechain"], Value::Null);
+        assert_eq!(p.mixer[2].comp_sidechain, None);
+    }
+
+    #[test]
+    fn mixer_sidechain_checked_against_links_in_the_same_call() {
+        let mut p = Project::empty();
+        // The sidechain 1 -> 2 plus OUT 2 -> 1, or SEND 2 -> 1, in one call is a loop: refused, nothing changes.
+        assert!(run_err(&mut p, "mixer.set", json!({"insert": 2, "comp_sidechain": 1, "route_to": 1})).contains("would make a loop"));
+        assert!(run_err(&mut p, "mixer.set", json!({"insert": 2, "comp_sidechain": 1, "send_to": 1})).contains("would make a loop"));
+        assert_eq!((p.mixer[2].comp_sidechain, p.mixer[2].route_to, p.mixer[2].send_to), (None, 0, None));
+        // A sidechain that is neither a number nor null is refused, like the other parameters.
+        for bad in [json!("3"), json!(true), json!([1])] {
+            assert!(run_err(&mut p, "mixer.set", json!({"insert": 2, "comp_sidechain": bad})).contains("comp_sidechain"));
+        }
+        assert_eq!(p.mixer[2].comp_sidechain, None);
     }
 
     #[test]
@@ -949,6 +1711,45 @@ mod tests {
     }
 
     #[test]
+    fn marker_commands() {
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "marker.add", json!({"bar": 8, "name": "Chorus"}));
+        assert_eq!((&r["marker"], &r["bar"], &r["name"]), (&json!(0), &json!(8), &json!("Chorus")));
+        let r = run_ok(&mut p, "marker.add", json!({"bar": 0}));
+        assert_eq!((&r["marker"], &r["name"]), (&json!(0), &json!("Marker 2")), "sorted before Chorus, default name");
+        run_ok(&mut p, "marker.add", json!({"bar": 4, "name": "  Verse "}));
+        let names = |p: &Project| p.markers.iter().map(|m| (m.bar, m.name.clone())).collect::<Vec<_>>();
+        assert_eq!(names(&p), vec![(0, "Marker 2".into()), (4, "Verse".into()), (8, "Chorus".into())]);
+        run_ok(&mut p, "marker.rename", json!({"index": 0, "name": "Intro"}));
+        assert_eq!(p.markers[0].name, "Intro");
+        let r = run_ok(&mut p, "marker.move", json!({"index": 0, "bar": 12}));
+        assert_eq!(r["marker"], json!(2), "the moved marker's new index");
+        assert_eq!(names(&p), vec![(4, "Verse".into()), (8, "Chorus".into()), (12, "Intro".into())]);
+        let info = run_ok(&mut p, "project.info", json!({}));
+        assert_eq!(info["markers"][2], json!({"index": 2, "bar": 12, "name": "Intro"}));
+        // errors change nothing
+        let before = p.markers.clone();
+        assert!(run_err(&mut p, "marker.remove", json!({"index": 3})).contains("marker 3 doesn't exist"));
+        assert!(run_err(&mut p, "marker.remove", json!({})).contains("index"));
+        assert!(run_err(&mut p, "marker.rename", json!({"index": 0, "name": "  "})).contains("empty"));
+        assert!(run_err(&mut p, "marker.rename", json!({"index": 7, "name": "x"})).contains("doesn't exist"));
+        assert!(run_err(&mut p, "marker.move", json!({"index": 0, "bar": 1.5})).contains("whole number"));
+        assert!(run_err(&mut p, "marker.move", json!({"index": 0})).contains("bar"));
+        assert!(run_err(&mut p, "marker.add", json!({"bar": -1})).contains("whole number"));
+        assert!(run_err(&mut p, "marker.add", json!({"name": "x"})).contains("bar"));
+        assert!(run_err(&mut p, "marker.add", json!({"bar": 1, "name": 5})).contains("text"));
+        assert_eq!(p.markers, before);
+        // the last bar of the song is the furthest a marker goes
+        let r = run_ok(&mut p, "marker.add", json!({"bar": MAX_SONG_BARS}));
+        assert_eq!(r["bar"], json!(MAX_SONG_BARS - 1));
+        let r = run_ok(&mut p, "marker.remove", json!({"index": 0}));
+        assert_eq!((&r["removed"], &r["markers"]), (&json!("Verse"), &json!(3)));
+        // saved with the project
+        let q = Project::from_json(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(q.markers, p.markers);
+    }
+
+    #[test]
     fn export_options_from_the_command() {
         let mut p = Project::empty();
         p.patterns[0].data[0].steps[0] = 1.0;
@@ -975,5 +1776,222 @@ mod tests {
         let r = run_ok(&mut p, "song.export_wav", json!({"path": ps, "from_bar": 1, "to_bar": 2}));
         assert_eq!((&r["from_bar"], &r["to_bar"], &r["sample_rate"]), (&json!(1.0), &json!(2.0), &json!(44100)));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The notes of a channel in a pattern as (key, start, len, vel), sorted by start then key.
+    fn sorted_notes(p: &Project, pi: usize, ci: usize) -> Vec<(u8, u32, u32, f32)> {
+        let mut v: Vec<_> = p.patterns[pi].data[ci].notes.iter().map(|n| (n.key, n.start, n.len, n.vel)).collect();
+        v.sort_by_key(|n| (n.1, n.0));
+        v
+    }
+
+    #[test]
+    fn midi_export_then_import_keeps_the_notes() {
+        let mut p = Project::empty();
+        let bass = p.add_channel(InstKind::Bass);
+        let keys = p.add_channel(InstKind::Keys);
+        let notes = [(36u8, 0u32, 48u32, 0.8f32), (43, 48, 24, 0.5), (36, 96, 7, 1.0), (40, 300, 1, 0.05)];
+        for (k, s, l, v) in notes {
+            p.patterns[0].data[bass].notes.push(Note { key: k, start: s, len: l, vel: v, muted: false });
+        }
+        // a chord, and two notes of the same key back to back
+        for (k, s, l) in [(60u8, 0u32, 96u32), (64, 0, 96), (67, 0, 96), (72, 100, 20), (72, 120, 20)] {
+            p.patterns[0].data[keys].notes.push(Note { key: k, start: s, len: l, vel: 0.7, muted: false });
+        }
+        p.tempo = 123.0;
+        let path = temp_path("roundtrip.mid");
+        let ps = path.to_str().unwrap();
+        let r = run_ok(&mut p, "song.export_midi", json!({"path": ps, "pattern": 0}));
+        assert_eq!((&r["ppq"], &r["tracks"]), (&json!(96), &json!(7)));
+
+        let mut q = Project::empty();
+        let r = run_ok(&mut q, "song.import_midi", json!({"path": ps}));
+        assert_eq!(r["division"], json!(96));
+        let pi = r["pattern"].as_u64().unwrap() as usize;
+        assert_eq!(pi, 1, "a new pattern after the existing one");
+        let chans: Vec<usize> = r["channels"].as_array().unwrap().iter().map(|c| c.as_u64().unwrap() as usize).collect();
+        assert_eq!(chans, [4, 5], "one new channel per track with notes");
+        assert_eq!(q.channels[4].name, p.channels[bass].name, "the track name names the channel");
+        assert_eq!(q.channels[4].kind, InstKind::Bass);
+        assert_eq!(q.channels[5].kind, InstKind::Keys);
+        for (src, dst) in [(bass, 4), (keys, 5)] {
+            let (a, b) = (sorted_notes(&p, 0, src), sorted_notes(&q, pi, dst));
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!((x.0, x.1, x.2), (y.0, y.1, y.2), "key, start and length");
+                assert!((x.3 - y.3).abs() <= 0.5 / 127.0 + 1e-6, "velocity {} came back as {}", x.3, y.3);
+            }
+        }
+        assert_eq!(r["notes"], json!(9));
+        assert_eq!((&r["file_tempo"], q.tempo), (&json!(123.0), DEFAULT_TEMPO), "the tempo is kept unless asked");
+        let r = run_ok(&mut q, "song.import_midi", json!({"path": ps, "set_tempo": true}));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((&r["pattern"], &r["tempo_set"], q.tempo), (&json!(2), &json!(true), 123.0));
+    }
+
+    #[test]
+    fn midi_song_export_follows_the_playlist() {
+        let mut p = Project::empty();
+        let path = temp_path("song.mid");
+        let ps = path.to_str().unwrap();
+        assert!(run_err(&mut p, "song.export_midi", json!({"path": ps})).contains("playlist is empty"));
+        assert!(run_err(&mut p, "song.export_midi", json!({"path": ps, "pattern": 3})).contains("doesn't exist"));
+        assert!(!path.exists(), "refused exports write no file");
+        p.patterns[0].data[0].steps[0] = 1.0;
+        run_ok(&mut p, "clip.add", json!({"pattern": 0, "track": 0, "bar": 2, "bars": 1}));
+        run_ok(&mut p, "song.export_midi", json!({"path": ps}));
+        let mut q = Project::empty();
+        let r = run_ok(&mut q, "song.import_midi", json!({"path": ps}));
+        std::fs::remove_file(&path).unwrap();
+        let pi = r["pattern"].as_u64().unwrap() as usize;
+        let ci = r["channels"][0].as_u64().unwrap() as usize;
+        assert_eq!(sorted_notes(&q, pi, ci), [(ROOT_KEY, 2 * BAR_TICKS, STEP_TICKS, 1.0)]);
+    }
+
+    #[test]
+    fn midi_import_converts_a_480_ppq_file() {
+        use midly::num::{u15, u24, u28, u4, u7};
+        use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+        let ev = |delta: u32, kind| TrackEvent { delta: u28::new(delta), kind };
+        let note = |ch: u8, key: u8, vel: u8| TrackEventKind::Midi { channel: u4::new(ch), message: MidiMessage::NoteOn { key: u7::new(key), vel: u7::new(vel) } };
+        let off = |ch: u8, key: u8| TrackEventKind::Midi { channel: u4::new(ch), message: MidiMessage::NoteOff { key: u7::new(key), vel: u7::new(64) } };
+        let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(u15::new(480))));
+        // 100 BPM, and events that are not notes
+        smf.tracks.push(vec![ev(0, TrackEventKind::Meta(MetaMessage::Tempo(u24::new(600_000)))), ev(0, TrackEventKind::Meta(MetaMessage::EndOfTrack))]);
+        smf.tracks.push(vec![
+            ev(0, TrackEventKind::Meta(MetaMessage::TrackName(b"Lead line"))),
+            ev(0, TrackEventKind::Midi { channel: u4::new(0), message: MidiMessage::ProgramChange { program: u7::new(5) } }),
+            // a quarter note at beat 1, then an eighth at beat 2 and a half (note-on with velocity 0 ends it)
+            ev(480, note(0, 72, 127)),
+            ev(480, off(0, 72)),
+            ev(240, note(0, 74, 64)),
+            ev(0, TrackEventKind::Midi { channel: u4::new(0), message: MidiMessage::Controller { controller: u7::new(7), value: u7::new(90) } }),
+            ev(240, note(0, 74, 0)),
+            // a tick that falls between project ticks: 1447 file ticks = 289.4 project ticks, so 289
+            ev(7, note(9, 38, 100)),
+            ev(120, off(9, 38)),
+            ev(0, TrackEventKind::Meta(MetaMessage::EndOfTrack)),
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let path = temp_path("ppq480.mid");
+        std::fs::write(&path, &bytes).unwrap();
+        let ps = path.to_str().unwrap();
+
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "song.import_midi", json!({"path": ps, "set_tempo": true}));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((&r["division"], &r["tempo_set"], &r["tempo"]), (&json!(480), &json!(true), &json!(100.0)));
+        let pi = r["pattern"].as_u64().unwrap() as usize;
+        let chans: Vec<usize> = r["channels"].as_array().unwrap().iter().map(|c| c.as_u64().unwrap() as usize).collect();
+        assert_eq!(chans.len(), 2, "MIDI channels 1 and 10 of one track are two parts");
+        let lead = sorted_notes(&p, pi, chans[0]);
+        assert_eq!(lead.iter().map(|n| (n.0, n.1, n.2)).collect::<Vec<_>>(), [(72, 96, 96), (74, 240, 48)]);
+        assert_eq!((lead[0].3, lead[1].3), (1.0, 64.0 / 127.0));
+        assert_eq!(p.channels[chans[0]].name, "Lead line");
+        assert_eq!(p.channels[chans[0]].kind, InstKind::Keys);
+        assert_eq!(sorted_notes(&p, pi, chans[1]).iter().map(|n| (n.0, n.1, n.2)).collect::<Vec<_>>(), [(38, 289, 24)]);
+        assert_eq!(p.channels[chans[1]].kind, InstKind::Snare);
+    }
+
+    #[test]
+    fn midi_import_refuses_bad_files() {
+        let mut p = Project::empty();
+        let before = p.clone();
+        let path = temp_path("bad.mid");
+        let ps = path.to_str().unwrap();
+        assert!(run_err(&mut p, "song.import_midi", json!({"path": ps})).contains("could not read"), "a missing file");
+        std::fs::write(&path, b"MThd this is not really a MIDI file").unwrap();
+        assert!(run_err(&mut p, "song.import_midi", json!({"path": ps})).contains("not a MIDI file"));
+        std::fs::write(&path, b"").unwrap();
+        assert!(run_err(&mut p, "song.import_midi", json!({"path": ps})).contains("not a MIDI file"));
+        // a valid file without notes
+        let mut smf = midly::Smf::new(midly::Header::new(midly::Format::SingleTrack, midly::Timing::Metrical(midly::num::u15::new(96))));
+        smf.tracks.push(vec![]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(run_err(&mut p, "song.import_midi", json!({"path": ps})).contains("no notes"));
+        assert!(run_err(&mut p, "song.import_midi", json!({"path": ps, "set_tempo": "yes"})).contains("set_tempo"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(run_err(&mut p, "song.import_midi", json!({})).contains("path"));
+        assert_eq!(p, before, "a refused import changes nothing");
+    }
+
+    #[test]
+    fn automation_add_set_points_and_remove() {
+        let mut p = Project::empty();
+        let r = run_ok(&mut p, "automation.add", json!({"track": 2, "bar": 1, "bars": 2, "target": "master.volume"}));
+        assert_eq!(r["clip"], json!(0));
+        assert_eq!(r["target"], json!("master.volume"));
+        assert_eq!(r["song_bars"], json!(3));
+        let c = &p.auto_clips[0];
+        assert_eq!((c.track, c.start, c.len), (2, BAR_TICKS, 2 * BAR_TICKS));
+        // the curve starts flat at the target's own value
+        assert_eq!(c.points, vec![AutoPoint { tick: 0, value: p.master_volume }, AutoPoint { tick: 2 * BAR_TICKS, value: p.master_volume }]);
+
+        let r = run_ok(&mut p, "automation.set_points", json!({"clip": 0, "points": [{"tick": 384, "value": 1.0}, [0, 0.0]]}));
+        assert_eq!(r["points"], json!([{"tick": 0, "value": 0.0}, {"tick": 384, "value": 1.0}]));
+        assert_eq!(p.auto_clips[0].points[1], AutoPoint { tick: 384, value: 1.0 });
+
+        let r = run_ok(&mut p, "automation.add", json!({"track": 0, "bar": 0, "target": "channel.1.pan"}));
+        assert_eq!(r["clip"], json!(1));
+        assert_eq!(p.auto_clips[1].len, 4 * BAR_TICKS, "4 bars by default");
+        assert_eq!(p.auto_clips[1].target, AutomationTarget::ChannelPan(1));
+        let keys = p.add_channel(InstKind::Keys);
+        for t in ["tempo", "channel.0.volume", &format!("channel.{keys}.cutoff"), "mixer.4.volume"] {
+            run_ok(&mut p, "automation.add", json!({"track": 0, "bar": 0, "bars": 1, "target": t}));
+        }
+        assert_eq!(info(&p)["automation_clips"].as_array().unwrap().len(), 6);
+
+        run_ok(&mut p, "automation.remove", json!({"clip": 0}));
+        assert_eq!(p.auto_clips.len(), 5);
+        assert_eq!(p.auto_clips[0].target, AutomationTarget::ChannelPan(1));
+    }
+
+    #[test]
+    fn automation_rejects_bad_targets_and_points() {
+        let mut p = Project::empty();
+        for t in ["channel.9.volume", "mixer.200.volume", "master.pan", "speed", ""] {
+            let e = run_err(&mut p, "automation.add", json!({"track": 0, "bar": 0, "bars": 1, "target": t}));
+            assert!(e.contains("target") || e.contains("doesn't exist") || e.contains("no track"), "{t}: {e}");
+        }
+        assert!(run_err(&mut p, "automation.add", json!({"track": 0, "bar": 0})).contains("target"));
+        assert!(run_err(&mut p, "automation.add", json!({"track": 0, "bar": 1.5, "target": "tempo"})).contains("bar"));
+        assert!(run_err(&mut p, "automation.add", json!({"track": 0, "bar": 0, "bars": 0, "target": "tempo"})).contains("bars"));
+        assert!(run_err(&mut p, "automation.add", json!({"track": 0, "bar": MAX_SONG_BARS, "bars": 1, "target": "tempo"})).contains("playlist ends"));
+        assert!(run_err(&mut p, "automation.add", json!({"track": PLAYLIST_TRACKS, "bar": 0, "target": "tempo"})).contains("track"));
+        assert!(p.auto_clips.is_empty(), "nothing was added");
+
+        run_ok(&mut p, "automation.add", json!({"track": 0, "bar": 0, "bars": 1, "target": "tempo"}));
+        let before = p.auto_clips[0].clone();
+        for pts in [json!([]), json!([{"tick": 385, "value": 0.5}]), json!([{"tick": 0, "value": 1.5}]), json!([{"tick": -1, "value": 0.5}]), json!(["x"]), json!(null)] {
+            run_err(&mut p, "automation.set_points", json!({"clip": 0, "points": pts}));
+        }
+        assert_eq!(p.auto_clips[0], before, "a refused curve changes nothing");
+        assert!(run_err(&mut p, "automation.set_points", json!({"clip": 3, "points": [[0, 0.5]]})).contains("doesn't exist"));
+        assert!(run_err(&mut p, "automation.remove", json!({"clip": 1})).contains("doesn't exist"));
+    }
+
+    #[test]
+    fn automation_targets_parse_and_print_the_same_names() {
+        let mut p = Project::empty();
+        p.add_channel(InstKind::Bass); // channel 4: a cutoff to automate
+        for t in [
+            AutomationTarget::MasterVolume,
+            AutomationTarget::Tempo,
+            AutomationTarget::ChannelVolume(2),
+            AutomationTarget::ChannelPan(0),
+            AutomationTarget::ChannelCutoff(4),
+            AutomationTarget::MixerVolume(5),
+            AutomationTarget::MixerCutoff(0),
+        ] {
+            assert_eq!(parse_target(&target_id(t), &p), Ok(t));
+        }
+        assert!(parse_target("channel.0.cutoff", &p).unwrap_err().contains("drum"));
+        for bad in ["", "volume", "channel.9.volume", "channel.x.pan", "mixer.127.volume", "channel.1.wobble", "master.pan"] {
+            assert!(parse_target(bad, &p).is_err(), "{bad}");
+        }
+        assert!((unit_to_tempo(tempo_to_unit(128.0)) - 128.0).abs() < 1e-3);
     }
 }

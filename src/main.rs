@@ -7,11 +7,14 @@ mod app;
 mod edit;
 mod engine;
 mod icon;
+#[cfg(not(target_arch = "wasm32"))]
+mod midi;
 mod mixer;
 mod model;
 mod piano;
 mod playlist;
 mod rack;
+mod sample;
 mod store;
 mod synth;
 mod widgets;

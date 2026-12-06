@@ -56,12 +56,13 @@ BeatCraft is **early alpha**. Today it can:
 - **Mix:** Master, 125 inserts and a Current track, ten effect slots per track, faders, pan, mute
   and solo, live meters; built-in low-pass filter, ping-pong delay, room reverb and soft limiter.
 - **Make sound:** eleven built-in instruments (kick, snare, clap, hats, tom, sub bass, saw lead,
-  pad, pluck, e-keys), all synthesised; play the selected channel from the computer keyboard.
+  pad, pluck, e-keys), all synthesised, plus a sampler that plays a WAV file you load; play the
+  selected channel from the computer keyboard.
 - **Save and share:** projects as `.beatcraft.json`, the song rendered to a 44.1 kHz WAV file.
-- **Automate:** 28 commands from the CLI and an MCP server.
+- **Automate:** 43 commands from the CLI and an MCP server.
 - **Run anywhere:** native on macOS, Windows and Linux, and in the browser (WebAssembly).
 
-Not yet: audio recording, sample loading, automation clips, MIDI input, plugins.
+Not yet: audio recording, MIDI input, plugins.
 
 ## Getting started
 
@@ -123,7 +124,7 @@ The wiki lives in [docs/wiki](docs/wiki/Home.md):
 ## Roadmap
 
 1. Route every button in the app through the command layer, plus a JSON control channel to drive the running window.
-2. Sample channels (WAV/FLAC/MP3), automation clips.
+2. Sample channels (WAV/FLAC/MP3).
 3. MIDI input, audio recording, CLAP plugins.
 4. Saving and loading projects in the browser build.
 

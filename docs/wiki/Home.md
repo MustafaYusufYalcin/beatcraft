@@ -13,17 +13,17 @@ project file.
 
 BeatCraft is **early alpha**. Today it can:
 
-- sequence drums with 16, 32 or 64 steps per pattern, per-step velocity and swing;
+- sequence drums with 16, 32 or 64 steps per pattern, per-step velocity, pitch, pan and shift (drawn in a graph editor) and swing;
 - write melodies in a piano roll;
 - arrange pattern clips on a playlist, in pattern mode or song mode;
 - mix on Master, 125 inserts and a Current track, with ten effect slots each (low-pass filter,
   ping-pong delay, room reverb, soft limiter);
 - play eleven built-in instruments;
 - save projects as `.beatcraft.json` files and render the song to a 44.1 kHz WAV file;
-- run 28 commands from the CLI and an MCP server;
+- run 43 commands from the CLI and an MCP server;
 - run natively on macOS, Windows and Linux, and in the browser (WebAssembly).
 
-Not yet: audio recording, sample loading, automation clips, MIDI input, plugins. The app's
+Not yet: audio recording, MIDI input, plugins. The app's
 buttons do not go through the command layer yet, and there is no way to drive the running window
 from outside.
 
@@ -33,7 +33,7 @@ from outside.
 |---|---|
 | [Getting Started](Getting-Started) | Build, run, window layout, shortcuts, where files are saved |
 | [Your First Beat](Your-First-Beat) | The same house beat built in the app, from the terminal and as one MCP call |
-| [Command Reference](Command-Reference) | All 28 commands and the `beatcraft-cli` program |
+| [Command Reference](Command-Reference) | All 43 commands and the `beatcraft-cli` program |
 | [MCP Setup](MCP-Setup) | Connect an AI assistant to BeatCraft |
 | [Project File Format](Project-File-Format) | The `.beatcraft.json` fields and what is repaired on load |
 | [Architecture](Architecture) | Binaries, modules and how the window and the audio thread talk |

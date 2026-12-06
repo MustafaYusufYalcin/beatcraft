@@ -79,7 +79,7 @@ play the demo song."
 | Area | Where | What it is |
 |---|---|---|
 | Menu bar | top | FILE, ADD (new channel), PATTERNS (new, copy of the current pattern, clear), VIEW, HELP; the status line and the project name |
-| Transport | top | PAT / SONG, play, stop, a record button that does nothing yet, tempo, TAP, song position, pattern selector, master VOL / PITCH / SWING knobs, scope, CPU and POLY readouts, "AUDIO ON" / "NO AUDIO", and buttons for the four panels |
+| Transport | top | PAT / SONG, play, stop, a record button that does nothing yet, FOLLOW (follow playhead), tempo, TAP, song position, pattern selector, master VOL / PITCH / SWING knobs, scope, CPU and POLY readouts, "AUDIO ON" / "NO AUDIO", and buttons for the four panels |
 | Browser | left | Patterns, channels, instruments (click to add a channel), effects (click to load into the first empty slot of the selected mixer track), projects |
 | Playlist | centre | The arrangement: clips on tracks, 24 of the 500 tracks shown |
 | Channel rack | floating window | One row per channel with mute, pan, volume, mixer route, name and the step buttons |
@@ -98,7 +98,7 @@ Open channel settings by double-clicking a channel name in the rack, or from its
 | Channel rack, mixer route box | Drag up or down to change the insert, click to show it in the mixer |
 | Channel rack, steps 16 / 32 / 64 | Sets the pattern length |
 | Piano roll | Click an empty cell to add a note (it is as long as the last one you drew or resized; 2 steps at first), drag a note to move it, drag its right edge to resize, right-click to delete. Click the keyboard on the left to hear a key. The velocity lane below sets velocity: click or drag near a note's start. Quantize snaps all note starts to the step grid |
-| Playlist | Click an empty cell to place the current pattern at that bar. Drag a clip to move it, drag its right edge to resize (in quarter bars), right-click to delete. Click a clip to make its pattern the current one. Click the ruler to move the song position |
+| Playlist | Click an empty cell to place the current pattern at that bar. Drag a clip to move it, drag its right edge to resize (in quarter bars), right-click to delete. Click a clip to make its pattern the current one. Click the ruler to move the song position. Right-click the ruler to add a time marker at that bar; click a marker to jump to it, drag it to move it, double-click to rename it, and right-click it to rename, delete or loop to the next marker |
 | Knobs | Drag up or down; hold Shift for fine control; scroll over them; double-click resets |
 | Faders | Drag; Shift for fine control; double-click resets to 0 dB (0.8) |
 | Tempo display | Drag up or down (0.5 BPM per pixel, whole BPM; Shift for 0.05 steps), scroll for 1 BPM, double-click for 140. Range 20 to 400 |
@@ -112,6 +112,7 @@ Shortcuts are ignored while a text field has focus, except Ctrl/Cmd+S.
 |---|---|
 | Space | Play, or pause and resume at the same position |
 | L | Switch between pattern and song mode, and return to the start |
+| Ctrl/Cmd + Shift + F | Follow playhead on or off. While playing, the playlist (song mode) and the piano roll (pattern mode) turn a page when the playhead reaches the right edge. Scrolling one of them sideways by hand pauses following until the next play. On by default; not saved in the project |
 | F5 or F6 | Show or hide the channel rack |
 | F7 | Show or hide the piano roll |
 | F8 | Show or hide the browser |

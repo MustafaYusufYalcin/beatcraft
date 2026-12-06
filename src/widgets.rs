@@ -35,6 +35,12 @@ pub fn shade(c: Color32, f: f32) -> Color32 {
 /// Rotary knob. Vertical drag changes value; double click resets. Returns true if changed.
 #[allow(clippy::too_many_arguments)]
 pub fn knob(ui: &mut Ui, value: &mut f32, min: f32, max: f32, default: f32, size: f32, color: Color32, tip: &str) -> bool {
+    knob_r(ui, value, min, max, default, size, color, tip).0
+}
+
+/// [`knob`] that also gives back its response, for a right-click menu.
+#[allow(clippy::too_many_arguments)]
+pub fn knob_r(ui: &mut Ui, value: &mut f32, min: f32, max: f32, default: f32, size: f32, color: Color32, tip: &str) -> (bool, Response) {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
     let mut changed = false;
     if resp.dragged() {
@@ -78,10 +84,8 @@ pub fn knob(ui: &mut Ui, value: &mut f32, min: f32, max: f32, default: f32, size
     }
     let a = a0 + sweep * t;
     p.line_segment([c + vec2(a.cos(), a.sin()) * (r * 0.25), c + vec2(a.cos(), a.sin()) * (r - 2.5)], Stroke::new(1.6_f32, col::TEXT));
-    if !tip.is_empty() {
-        resp.on_hover_text(format!("{tip}: {}", fmt_val(*value, min, max)));
-    }
-    changed
+    let resp = if tip.is_empty() { resp } else { resp.on_hover_text(format!("{tip}: {}", fmt_val(*value, min, max))) };
+    (changed, resp)
 }
 
 fn fmt_val(v: f32, min: f32, max: f32) -> String {
@@ -137,8 +141,8 @@ pub fn flat_button(ui: &mut Ui, text: &str, active: bool, w: f32, h: f32, active
     resp
 }
 
-/// Vertical fader (0..1). Returns true if changed.
-pub fn fader(ui: &mut Ui, value: &mut f32, default: f32, rect: Rect) -> bool {
+/// Vertical fader (0..1). Returns whether it changed, and its response for a right-click menu.
+pub fn fader_r(ui: &mut Ui, value: &mut f32, default: f32, rect: Rect) -> (bool, Response) {
     let resp = ui.interact(rect, ui.id().with(("fader", rect.min.x as i32, rect.min.y as i32)), Sense::click_and_drag());
     let mut changed = false;
     if resp.dragged() {
@@ -167,8 +171,8 @@ pub fn fader(ui: &mut Ui, value: &mut f32, default: f32, rect: Rect) -> bool {
     let cap = Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 4.0, 11.0));
     p.rect_filled(cap, 2.0, Color32::from_rgb(0x9a, 0xa6, 0xac));
     p.line_segment([pos2(cap.left() + 2.0, y), pos2(cap.right() - 2.0, y)], Stroke::new(1.0_f32, col::DARKER));
-    resp.on_hover_text(format!("{:.1} dB", crate::model::fader_db(*value)));
-    changed
+    let resp = resp.on_hover_text(format!("{:.1} dB", crate::model::fader_db(*value)));
+    (changed, resp)
 }
 
 /// Stereo peak meter with peak-hold ticks.

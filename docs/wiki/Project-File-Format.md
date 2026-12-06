@@ -34,7 +34,9 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | `track_names` | array of string | Exactly 500 playlist track names |
 | `track_mutes`, `track_solos` | array of boolean | Playlist track mute and solo, 500 each. Optional: missing means all `false` |
 | `loop_range` | `[start, end]` or null | Song loop in ticks, start before end, both at most 384000. Optional: missing means no loop |
+| `markers` | array of Marker | Named time markers on the playlist ruler: `{"bar": number, "name": string}`, `bar` counted from 0. Optional: missing means none |
 | `automations` | array of AutomationLane | Automation lanes, played in song mode. Optional: missing means none |
+| `auto_clips` | array of AutomationClip | Automation clips on the playlist, played in song mode. Optional: missing means none |
 | `mixer` | array of Insert | Exactly 127: index 0 is Master, 1 to 125 inserts, 126 Current |
 | `metronome` | boolean | The metronome click on live playback (MET). Optional: missing means `false` |
 | `count_in_bars` | number | Count-in before live playback: 0, 1, 2 or 4 bars. Optional: missing means 0 |
@@ -44,7 +46,7 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | Field | Type | Meaning |
 |---|---|---|
 | `name` | string | Shown in the rack |
-| `kind` | string | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Sub808`, `Lead`, `Pad`, `Pluck`, `Keys` or `Bell` |
+| `kind` | string | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Sub808`, `Lead`, `Pad`, `Pluck`, `Keys`, `Bell` or `Sampler` |
 | `volume` | number | 0 to 1 |
 | `pan` | number | -1 (left) to 1 (right) |
 | `pitch` | number | Semitones, -24 to 24 |
@@ -53,6 +55,7 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | `insert` | number | Mixer track the channel plays into, 0 to 125 |
 | `color` | `[r, g, b]` | Three numbers 0 to 255 |
 | `params` | SynthParams | Sound settings |
+| `sample` | SampleSlot | *optional* The audio file a `Sampler` channel plays. Kept when the channel changes to another instrument, so switching back finds it. Missing means none (and is not written) |
 
 ### SynthParams
 
@@ -65,6 +68,16 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | `cutoff` | Low-pass cutoff of the instrument, 0 to 1 |
 | `reso` | Filter resonance, 0 to 1 |
 | `tone` | Drum tone, or oscillator detune, 0 to 1 |
+| `lfo_rate` | *optional* LFO speed in Hz, 0.05 to 20 [5] |
+| `lfo_amount` | *optional* LFO depth, 0 to 1; 0 switches the LFO off, so older files sound as before [0] |
+| `lfo_target` | *optional* `"Pitch"` (up to 2 semitones each way at depth 1) or `"Cutoff"` (up to 3 octaves each way) [`"Pitch"`] |
+
+### SampleSlot
+
+| Field | Type | Meaning |
+|---|---|---|
+| `path` | string | The WAV file, as it was loaded. The audio itself is never stored: it is read again when the project opens. A file that can't be read leaves the channel silent and keeps the path |
+| `root_key` | number | *optional* The key that plays the file at its own pitch, 0 to 127 (60 = C5) [60] |
 
 ### Pattern
 
@@ -81,6 +94,9 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 |---|---|---|
 | `steps` | array of number | One velocity per step, 0 to 1. 0 is off. The length equals the pattern's `steps` |
 | `notes` | array of Note | Piano-roll notes |
+| `step_pitch` | array of number | Optional. Per-step pitch offset in whole semitones, -12 to 12. Missing (older files) means 0 on every step |
+| `step_pan` | array of number | Optional. Per-step pan offset, -1 (left) to 1 (right). Missing means 0 |
+| `step_shift` | array of number | Optional. Per-step start delay as a fraction of a step, 0 to 0.95. Missing means 0 |
 
 ### Note
 
@@ -132,8 +148,11 @@ Fields marked *optional* may be missing; the default is in brackets.
 | `route_to` | number | *optional* OUT bus: 0 is Master, 1 to 125 another insert [0] |
 | `send_to` | number or null | *optional* Aux SEND bus, 1 to 125, or null [null] |
 | `send_amount` | number | *optional* Aux send level, 0 to 1 [0] |
+| `comp_sidechain` | number | *optional* The insert, 1 to 125, whose output drives this insert's compressor instead of its own signal. Missing means the compressor hears its own track (and is not written) |
 
-Routing (`route_to`, `send_to`) must not form a loop through OUT and SEND links. A project that
+Routing (`route_to`, `send_to`, `comp_sidechain`) must not form a loop through OUT, SEND and sidechain
+links (a sidechain from insert `s` into insert `t` counts as a link from `s` to `t`, since `s` must be
+processed first). A project that
 has one is repaired on load (see below).
 
 ### Compressor
@@ -154,10 +173,24 @@ never writes it.
 | Field | Type | Meaning |
 |---|---|---|
 | `name` | string | Shown in the automation list |
-| `target` | string or object | `"MasterVolume"`, or an object such as `{"MixerVolume": 3}`, `{"MixerCutoff": 3}`, `{"MixerDelay": 3}`, `{"MixerReverb": 3}` or `{"ChannelVolume": 0}`, where the number is the mixer track or channel index |
+| `target` | string or object | `"MasterVolume"`, or an object such as `{"MixerVolume": 3}`, `{"MixerCutoff": 3}`, `{"MixerDelay": 3}`, `{"MixerReverb": 3}` or `{"ChannelVolume": 0}`, `"Tempo"`, `{"ChannelPan": 0}` or `{"ChannelCutoff": 0}`, where the number is the mixer track or channel index |
 | `color` | `[r, g, b]` | Three numbers 0 to 255 |
 | `points` | array of `{"tick", "value"}` | Breakpoints: `tick` in song ticks, `value` in the target's own range |
 | `muted` | boolean | *optional* [`false`] |
+
+### AutomationClip
+
+| Field | Type | Meaning |
+|---|---|---|
+| `track` | number | Playlist track, 0 to 499 |
+| `start` | number | First tick in the song |
+| `len` | number | Length in ticks, at least 1; the clip ends by tick 384000 |
+| `target` | string or object | As for an AutomationLane. A clip whose channel is missing is dropped on load |
+| `points` | array of `{"tick", "value"}` | Breakpoints: `tick` from the clip's start (0 to `len`), `value` 0 to 1, straight lines between them. At most 4096 |
+| `muted` | boolean | *optional* [`false`] |
+
+Where an automation clip covers the playhead it wins over an automation lane with the same target.
+A `Tempo` value maps 0 to 1 onto 20 to 400 BPM, a `ChannelPan` value onto hard left to hard right.
 
 ## A real excerpt
 
@@ -252,8 +285,12 @@ rules, in order:
   names an insert from 1 to 125 other than the track itself.
 - Loops are broken: a route or send that would lead back to its own track (through OUT and SEND links)
   is cleared. Tracks are checked in index order, and each link that would close a loop is dropped.
+- `comp_sidechain` is cleared on Master and Current, when it names a track outside 1 to 125 or the
+  track itself, and when it would close a loop through OUT, SEND and sidechain links.
 - `loop_range` is clamped to the song and dropped when its end is not after its start.
 - `track_mutes` and `track_solos` are cut or padded to 500 entries.
+- `markers` are cut to 999, a `bar` past 999 is moved to 999, names are trimmed and cut to 48 characters
+  (an empty name becomes "Marker"), and the list is sorted by bar.
 
 **Playlist**
 - `track_names` is cut or padded (`Track 1`, `Track 2`, …) to exactly 500.
@@ -263,8 +300,12 @@ rules, in order:
 - `solo` is read as `false` when missing.
 - `insert` is limited to 125. `volume` is clamped to 0 to 1 (not finite becomes 0.8), `pan` to
   -1 to 1 (not finite becomes 0), `pitch` to -24 to 24 (not finite becomes 0).
-- If any `params` value is not finite, all `params` of that channel are replaced by the
-  instrument's defaults.
+- If any of `attack`, `decay`, `sustain`, `release`, `cutoff`, `reso` or `tone` is not finite, all
+  `params` of that channel are replaced by the instrument's defaults.
+- `lfo_rate` is clamped to 0.05 to 20 Hz (not finite becomes 5) and `lfo_amount` to 0 to 1 (not
+  finite becomes 0).
+- A `sample`'s `root_key` is limited to 127. Its file is read again; a file that is missing or
+  can't be read is not an error: the channel stays silent and keeps its path.
 
 **Patterns**
 - An empty `patterns` list gets one empty pattern; more than 999 are cut.
@@ -272,6 +313,9 @@ rules, in order:
 - `data` is cut to the number of channels and padded with empty rows, and every `steps` list is
   cut or padded with zeros to the pattern's length.
 - Step velocities are clamped to 0 to 1 (not finite becomes 0).
+- `step_pitch`, `step_pan` and `step_shift` are cut or padded with zeros to the pattern's length
+  like `steps`, then clamped to their ranges (pitch also rounded to whole semitones; not finite
+  becomes 0).
 - Notes: `key` is limited to 127; `vel` is clamped to 0.05 to 1 (not finite becomes 0.8); `start`
   is limited to the last tick before bar 1000; `len` is clamped to at least 1 tick and so that the
   note ends no later than bar 1000.

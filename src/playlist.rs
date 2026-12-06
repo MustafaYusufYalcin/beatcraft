@@ -7,9 +7,27 @@ use crate::piano::snap_box;
 use crate::widgets::{self, col};
 use egui::{pos2, vec2, Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind};
 
+/// The colour of automation: the toolbar's Auto buttons and the dot on an automated control.
+pub const AUTO_COL: Color32 = Color32::from_rgb(0xb0, 0x8a, 0xe0);
+
 const TRACK_H: f32 = 44.0;
+/// The colour of automation clips and their editor.
+const AUTO_COLOR: Color32 = Color32::from_rgb(0xb0, 0x8a, 0xe0);
 const HEADER_W: f32 = 136.0;
-const RULER_H: f32 = 22.0;
+const RULER_H: f32 = 36.0;
+/// The lower part of the ruler, where the time markers sit.
+const MARKER_STRIP_H: f32 = 15.0;
+const MARKER_COL: Color32 = Color32::from_rgb(0xf2, 0xc9, 0x6b);
+
+/// What the user did to a time marker this frame; applied after the ruler is drawn.
+enum MarkerAction {
+    Jump(u32),
+    Rename(usize),
+    Remove(usize),
+    LoopToNext(usize),
+    DragTo(usize, u32),
+    Drop(usize),
+}
 pub const SHOWN_TRACKS: usize = 64;
 
 impl App {
@@ -45,10 +63,29 @@ impl App {
             tb.label(RichText::new("Zoom").size(10.5).color(col::DIM));
             tb.add(egui::Slider::new(&mut self.bar_px, 24.0..=160.0).show_value(false));
             tb.add_space(6.0);
-            let auto_col = Color32::from_rgb(0xb0, 0x8a, 0xe0);
+            let auto_col = AUTO_COL;
             if widgets::flat_button(&mut tb, "Auto", self.show_automation, 40.0, 19.0, auto_col).on_hover_text("Toggle automation lane editor").clicked() {
                 self.show_automation = !self.show_automation;
             }
+            let sel_ch = self.selected_channel;
+            let sel_ins = self.selected_insert;
+            tb.menu_button(RichText::new("+ Auto clip").size(11.0).color(auto_col), |ui| {
+                let mut targets = vec![AutomationTarget::MasterVolume, AutomationTarget::Tempo];
+                if sel_ch < self.project.channels.len() {
+                    targets.extend([AutomationTarget::ChannelVolume(sel_ch), AutomationTarget::ChannelPan(sel_ch), AutomationTarget::ChannelCutoff(sel_ch)]);
+                }
+                targets.push(AutomationTarget::MixerVolume(sel_ins));
+                targets.retain(|t| t.can_add(&self.project));
+                for t in targets {
+                    if ui.button(t.label(&self.project)).clicked() {
+                        let bar = self.playlist_cursor.0 / BAR_TICKS;
+                        self.add_automation_clip(t, bar * BAR_TICKS);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Place an automation clip at the playlist cursor (or right-click a knob or fader: Create automation clip)");
             if let Some((ls, le)) = self.project.loop_range {
                 tb.add_space(6.0);
                 let b0 = ls / BAR_TICKS + 1;
@@ -63,14 +100,16 @@ impl App {
             }
             tb.add_space(6.0);
             tb.label(
-                RichText::new(format!("{} clips · {} bars · right-drag ruler for loop", self.project.clips.len(), self.project.song_length_ticks() / BAR_TICKS,))
-                    .size(10.5)
-                    .color(col::DIM),
+                RichText::new(
+                    format!("{} clips · {} bars · right-click ruler: marker · right-drag: loop", self.project.clips.len(), self.project.song_length_ticks() / BAR_TICKS,),
+                )
+                .size(10.5)
+                .color(col::DIM),
             );
 
             let bar_ticks = BAR_TICKS as f32;
             let tick_px = self.bar_px / bar_ticks;
-            let bars = (self.project.song_length_ticks() as f32 / bar_ticks) as usize + 16;
+            let bars = edit::playlist_bars(self.project.song_length_ticks(), &self.project.markers);
             let w = HEADER_W + bars as f32 * self.bar_px;
             let h = RULER_H + SHOWN_TRACKS as f32 * TRACK_H;
             let any_track_solo = self.project.track_solos.iter().any(|&s| s);
@@ -80,7 +119,13 @@ impl App {
 
             let auto_h = if self.show_automation { 104.0 } else { 0.0 };
             let scroll_max_h = (ui.available_height() - auto_h).max(120.0);
-            let pl_out = egui::ScrollArea::both().id_salt("pl").max_height(scroll_max_h).auto_shrink([false, false]).show(ui, |ui| {
+            // follow playhead: turn a page when the playhead reaches the right edge
+            let follow_ask = self.follow_playlist.target(self.following(true), HEADER_W + self.pos_ticks as f32 * tick_px);
+            let mut pl_scroll = egui::ScrollArea::both().id_salt("pl").max_height(scroll_max_h).auto_shrink([false, false]);
+            if let Some(x) = follow_ask {
+                pl_scroll = pl_scroll.horizontal_scroll_offset(x);
+            }
+            let pl_out = pl_scroll.show(ui, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
                 let p = ui.painter().clone();
                 let grid = Rect::from_min_max(pos2(rect.left() + HEADER_W, rect.top() + RULER_H), rect.max);
@@ -109,6 +154,125 @@ impl App {
                 // song end marker
                 let end_x = grid.left() + self.project.song_length_ticks() as f32 * tick_px;
                 p.line_segment([pos2(end_x, ruler.top()), pos2(end_x, ruler.bottom())], Stroke::new(2.0_f32, col::ACCENT));
+
+                // time markers: a flag with the name in the lower strip of the ruler
+                let mut marker_action: Option<MarkerAction> = None;
+                let strip_top = ruler.bottom() - MARKER_STRIP_H;
+                // a marker can be dropped anywhere the playlist is drawn (the drawn width grows with it)
+                let last_bar = (bars as u32).min(MAX_SONG_BARS) - 1;
+                let marker_bar_at = |x: f32| (((x - grid.left()) / self.bar_px).round().max(0.0) as u32).min(last_bar);
+                let galleys: Vec<_> = self.project.markers.iter().map(|m| p.layout_no_wrap(m.name.clone(), FontId::proportional(10.0), col::DARKER)).collect();
+                let marker_xs: Vec<f32> = (0..self.project.markers.len())
+                    .map(|i| {
+                        let bar_at = match self.marker_drag {
+                            Some((d, b)) if d == i => b,
+                            _ => self.project.markers[i].bar,
+                        };
+                        grid.left() + bar_at as f32 * self.bar_px
+                    })
+                    .collect();
+                // flags of markers on the same bar sit side by side, so each can be reached
+                let flag_lefts = edit::stack_flags(&marker_xs.iter().zip(&galleys).map(|(&x, g)| (x, g.size().x + 8.0)).collect::<Vec<_>>(), 2.0);
+                for (i, (m, galley)) in self.project.markers.iter().zip(galleys).enumerate() {
+                    let x = marker_xs[i];
+                    let flag = Rect::from_min_size(pos2(flag_lefts[i], strip_top + 1.0), vec2(galley.size().x + 8.0, MARKER_STRIP_H - 2.0));
+                    p.line_segment([pos2(x, strip_top - 4.0), pos2(x, ruler.bottom())], Stroke::new(1.5_f32, MARKER_COL));
+                    if self.renaming_marker == Some(i) {
+                        continue; // the rename field is drawn below
+                    }
+                    p.rect_filled(flag, egui::CornerRadius { nw: 0, ne: 3, sw: 0, se: 3 }, MARKER_COL);
+                    p.galley(pos2(flag.left() + 4.0, flag.center().y - galley.size().y / 2.0), galley, col::DARKER);
+                    let mresp = ui.interact(flag, ui.id().with(("pl_marker", i)), Sense::click_and_drag());
+                    if mresp.double_clicked() {
+                        marker_action = Some(MarkerAction::Rename(i));
+                    } else if mresp.clicked() {
+                        marker_action = Some(MarkerAction::Jump(m.bar));
+                    }
+                    if mresp.dragged_by(PointerButton::Primary) {
+                        if let Some(pp) = mresp.interact_pointer_pos() {
+                            marker_action = Some(MarkerAction::DragTo(i, marker_bar_at(pp.x)));
+                        }
+                    }
+                    if mresp.drag_stopped() {
+                        marker_action = Some(MarkerAction::Drop(i));
+                    }
+                    if mresp.hovered() && self.marker_drag.is_none() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    let has_loop = self.project.marker_loop(i).is_some();
+                    mresp.context_menu(|ui| {
+                        if ui.button("Rename").clicked() {
+                            marker_action = Some(MarkerAction::Rename(i));
+                            ui.close();
+                        }
+                        if ui.add_enabled(has_loop, egui::Button::new("Loop to next marker")).clicked() {
+                            marker_action = Some(MarkerAction::LoopToNext(i));
+                            ui.close();
+                        }
+                        if ui.button("Delete marker").clicked() {
+                            marker_action = Some(MarkerAction::Remove(i));
+                            ui.close();
+                        }
+                    });
+                    mresp.on_hover_text(format!("{} (bar {})\nClick: jump here · Drag: move · Double-click: rename · Right-click: menu", m.name, m.bar + 1));
+                }
+                if let Some(i) = self.renaming_marker {
+                    if let Some(bar_at) = self.project.markers.get(i).map(|m| m.bar) {
+                        let x = grid.left() + bar_at as f32 * self.bar_px;
+                        let edit_r = Rect::from_min_size(pos2(x, strip_top - 3.0), vec2(120.0, MARKER_STRIP_H + 3.0));
+                        let mut eui = ui.new_child(egui::UiBuilder::new().max_rect(edit_r));
+                        let te = eui
+                            .add(egui::TextEdit::singleline(&mut self.project.markers[i].name).char_limit(MARKER_NAME_MAX).desired_width(116.0).font(FontId::proportional(10.0)));
+                        if std::mem::take(&mut self.focus_rename) {
+                            te.request_focus();
+                        }
+                        if te.changed() {
+                            self.mark();
+                        }
+                        if te.lost_focus() || ui.input(|inp| inp.key_pressed(egui::Key::Enter) || inp.key_pressed(egui::Key::Escape)) {
+                            self.renaming_marker = None;
+                            let m = &mut self.project.markers[i];
+                            m.name = clean_marker_name(&m.name).unwrap_or_else(|| "Marker".into());
+                            self.mark();
+                        }
+                    } else {
+                        self.renaming_marker = None;
+                    }
+                }
+                match marker_action {
+                    Some(MarkerAction::Jump(b)) => {
+                        self.song_mode = true;
+                        self.set_position(f64::from(b * BAR_TICKS));
+                    }
+                    Some(MarkerAction::Rename(i)) => {
+                        self.renaming_marker = Some(i);
+                        self.focus_rename = true;
+                    }
+                    Some(MarkerAction::Remove(i)) => {
+                        if i < self.project.markers.len() {
+                            let m = self.project.markers.remove(i);
+                            self.hint = format!("Deleted marker {}", m.name);
+                            self.mark();
+                        }
+                    }
+                    Some(MarkerAction::LoopToNext(i)) => {
+                        if let Some(r) = self.project.marker_loop(i) {
+                            self.project.loop_range = Some(r);
+                            self.hint = format!("Loop: bars {}-{}", r.0 / BAR_TICKS + 1, r.1.div_ceil(BAR_TICKS));
+                            self.mark();
+                        }
+                    }
+                    Some(MarkerAction::DragTo(i, b)) => self.marker_drag = Some((i, b)),
+                    Some(MarkerAction::Drop(i)) => {
+                        if let Some((d, b)) = self.marker_drag.take() {
+                            if d == i && self.project.markers.get(i).is_some_and(|m| m.bar != b) {
+                                self.project.move_marker(i, b);
+                                self.mark();
+                            }
+                        }
+                    }
+                    None => {}
+                }
 
                 // tracks
                 for t in 0..SHOWN_TRACKS {
@@ -199,6 +363,16 @@ impl App {
                     let x1 = grid.left() + le as f32 * tick_px;
                     p.line_segment([pos2(x0, grid.top()), pos2(x0, grid.bottom())], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xe0, 0x58, 0x5c, 120)));
                     p.line_segment([pos2(x1, grid.top()), pos2(x1, grid.bottom())], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xe0, 0x58, 0x5c, 120)));
+                }
+
+                // time marker guides across the grid
+                for (i, m) in self.project.markers.iter().enumerate() {
+                    let bar_at = match self.marker_drag {
+                        Some((d, b)) if d == i => b,
+                        _ => m.bar,
+                    };
+                    let x = grid.left() + bar_at as f32 * self.bar_px;
+                    p.line_segment([pos2(x, grid.top()), pos2(x, grid.bottom())], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xf2, 0xc9, 0x6b, 70)));
                 }
 
                 // clips
@@ -295,6 +469,37 @@ impl App {
                     }
                 }
 
+                // automation clips
+                let span_rect = |track: usize, start: u32, len: u32| {
+                    Rect::from_min_size(
+                        pos2(grid.left() + start as f32 * tick_px, grid.top() + track as f32 * TRACK_H + 1.0),
+                        vec2((len as f32 * tick_px - 1.0).max(4.0), TRACK_H - 3.0),
+                    )
+                };
+                for (i, c) in self.project.auto_clips.iter().enumerate() {
+                    if c.track >= SHOWN_TRACKS {
+                        continue;
+                    }
+                    let r = span_rect(c.track, c.start, c.len);
+                    let ac = if c.muted { col::DIM } else { AUTO_COLOR };
+                    let open = self.auto_edit == Some(i);
+                    p.rect_filled(r, 3.0, widgets::shade(ac, if c.muted { 0.25 } else { 0.3 }));
+                    let title = Rect::from_min_size(r.min, vec2(r.width(), 13.0));
+                    p.rect_filled(title, 3.0, widgets::shade(ac, if c.muted { 0.45 } else { 0.75 }));
+                    p.rect_stroke(r, 3.0, Stroke::new(1.0_f32, if open { Color32::WHITE } else { ac }), StrokeKind::Inside);
+                    let clip_p = p.with_clip_rect(r.shrink(1.0));
+                    clip_p.text(title.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, c.target.label(&self.project), FontId::proportional(10.0), col::DARKER);
+                    let body = Rect::from_min_max(pos2(r.left() + 1.0, title.bottom() + 2.0), pos2(r.right() - 1.0, r.bottom() - 3.0));
+                    let y_of = |v: f32| body.bottom() - v * body.height();
+                    let mut line: Vec<egui::Pos2> = Vec::with_capacity(c.points.len() + 2);
+                    if let (Some(first), Some(last)) = (c.points.first(), c.points.last()) {
+                        line.push(pos2(r.left(), y_of(first.value)));
+                        line.extend(c.points.iter().map(|pt| pos2(r.left() + pt.tick as f32 * tick_px, y_of(pt.value))));
+                        line.push(pos2(r.right(), y_of(last.value)));
+                    }
+                    clip_p.add(egui::Shape::line(line, Stroke::new(1.5_f32, if c.muted { col::DIM } else { Color32::WHITE })));
+                }
+
                 // playhead
                 if self.song_mode {
                     let x = grid.left() + self.pos_ticks as f32 * tick_px;
@@ -311,6 +516,12 @@ impl App {
                         }
                     }
                     None
+                };
+                let auto_hit = |clips: &[AutomationClip], pos: egui::Pos2| -> Option<(usize, bool)> {
+                    clips.iter().enumerate().rev().filter(|(_, c)| c.track < SHOWN_TRACKS).find_map(|(i, c)| {
+                        let r = span_rect(c.track, c.start, c.len);
+                        r.contains(pos).then_some((i, pos.x > r.right() - 7.0))
+                    })
                 };
                 let to_tick = |x: f32| ((x - grid.left()) / tick_px).max(0.0);
                 let (cmd_held, shift_held, alt_held) = ui.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
@@ -350,6 +561,15 @@ impl App {
                                     self.mark();
                                 }
                             }
+                        } else if resp.secondary_clicked() {
+                            let name = self.project.next_marker_name();
+                            let b = ((to_tick(pos.x) / bar_ticks).floor() as u32).min(MAX_SONG_BARS - 1);
+                            if let Some(i) = self.project.add_marker(b, name) {
+                                self.renaming_marker = Some(i);
+                                self.focus_rename = true;
+                                self.hint = format!("Added a marker at bar {}: type its name", b + 1);
+                                self.mark();
+                            }
                         } else if resp.clicked() || resp.dragged_by(PointerButton::Primary) {
                             self.song_mode = true;
                             self.set_position(snap_bar(to_tick(pos.x)) as f64);
@@ -362,7 +582,26 @@ impl App {
                             let track = (((pos.y - grid.top()) / TRACK_H).floor().max(0.0) as usize).min(SHOWN_TRACKS - 1);
                             self.focus = Focus::Playlist;
                             self.playlist_cursor = (snap.floor(to_tick(pos.x)), track);
+                            let auto_here = auto_hit(&self.project.auto_clips, pos);
                             match self.playlist_tool {
+                                tool if auto_here.is_some() => {
+                                    if let Some((ai, edge)) = auto_here {
+                                        if tool == PlaylistTool::Mute {
+                                            self.project.auto_clips[ai].muted = !self.project.auto_clips[ai].muted;
+                                            self.mark();
+                                        } else if start_drag {
+                                            let c = &self.project.auto_clips[ai];
+                                            self.clip_drag = Some(if edge {
+                                                ClipDrag::AutoResize { idx: ai }
+                                            } else {
+                                                ClipDrag::AutoMove { idx: ai, grab_ticks: to_tick(pos.x) - c.start as f32, grab_track: track as i64 - c.track as i64 }
+                                            });
+                                            self.auto_edit = Some(ai);
+                                        } else {
+                                            self.auto_edit = Some(ai);
+                                        }
+                                    }
+                                }
                                 PlaylistTool::Slice => {
                                     if start_drag {
                                         self.clip_drag = Some(ClipDrag::Slice { from: pos });
@@ -438,7 +677,13 @@ impl App {
                         }
                         if resp.secondary_clicked() {
                             self.focus = Focus::Playlist;
-                            if let Some((i, _)) = hit(&self.project.clips, pos) {
+                            if let Some((ai, _)) = auto_hit(&self.project.auto_clips, pos) {
+                                self.project.auto_clips.remove(ai);
+                                self.auto_edit = None;
+                                self.auto_point_drag = None;
+                                self.hint = "Removed automation clip".into();
+                                self.mark();
+                            } else if let Some((i, _)) = hit(&self.project.clips, pos) {
                                 if self.clip_sel.contains(i) {
                                     edit::remove_selected(&mut self.project.clips, &self.clip_sel);
                                 } else {
@@ -486,6 +731,30 @@ impl App {
                                     let (t0, t1) = (to_tick(from.x.min(pos.x)) as u32, to_tick(from.x.max(pos.x)) as u32 + 1);
                                     let tr = |y: f32| (((y - grid.top()) / TRACK_H).floor().max(0.0) as usize).min(SHOWN_TRACKS - 1);
                                     self.clip_sel = edit::clips_in_rect(&self.project.clips, t0, t1, tr(from.y.min(pos.y)), tr(from.y.max(pos.y)));
+                                }
+                                Some(ClipDrag::AutoMove { idx, grab_ticks, grab_track }) => {
+                                    if let Some(c) = self.project.auto_clips.get_mut(idx) {
+                                        let start = (snap.round(to_tick(pos.x) - grab_ticks)).min(MAX_TICKS.saturating_sub(c.len));
+                                        let tr = (track as i64 - grab_track).clamp(0, SHOWN_TRACKS as i64 - 1) as usize;
+                                        if c.start != start || c.track != tr {
+                                            c.start = start;
+                                            c.track = tr;
+                                            self.dirty = true;
+                                        }
+                                    }
+                                }
+                                Some(ClipDrag::AutoResize { idx }) => {
+                                    if let Some(c) = self.project.auto_clips.get_mut(idx) {
+                                        let g = snap.ticks().max(STEP_TICKS);
+                                        let end = ((to_tick(pos.x) / g as f32).round() as u32) * g;
+                                        let len = end.saturating_sub(c.start).max(g).min(MAX_TICKS - c.start);
+                                        if len != c.len {
+                                            c.len = len;
+                                            // points past the new end move onto it
+                                            c.tidy();
+                                            self.dirty = true;
+                                        }
+                                    }
                                 }
                                 Some(ClipDrag::Slice { .. }) | Some(ClipDrag::LoopSelect { .. }) | None => {}
                             }
@@ -552,6 +821,7 @@ impl App {
                     self.mark();
                 }
             }
+            self.follow_observe(true, follow_ask, pl_out.state.offset.x, pl_out.inner_rect.width(), pl_out.content_size.x);
             if self.show_automation {
                 self.automation_drawer(ui, pl_out.state.offset.x, tick_px, bars);
             }
@@ -773,6 +1043,211 @@ impl App {
         }
         if resp.drag_stopped() {
             self.auto_drag = None;
+        }
+    }
+}
+
+/// The controls' automation menus: the target picked this frame, and what moves each automated
+/// target (from [`Project::automated_by`], refreshed once a frame so the controls can read it while
+/// the project is borrowed for editing).
+#[derive(Default)]
+pub struct AutoMenu {
+    pub picked: Option<AutomationTarget>,
+    automated: Vec<(AutomationTarget, String)>,
+}
+
+impl AutoMenu {
+    pub fn refresh(&mut self, p: &Project) {
+        self.automated.clear();
+        let targets = p.auto_clips.iter().map(|c| c.target).chain(p.automations.iter().map(|l| l.target));
+        for t in targets {
+            if !self.automated.iter().any(|(x, _)| *x == t) {
+                if let Some(by) = p.automated_by(t) {
+                    self.automated.push((t, by));
+                }
+            }
+        }
+    }
+}
+
+/// Adds "Create automation clip" to a control's right-click menu. Picking it asks for a clip of
+/// `target`, which the app makes after the panels draw. When automation already moves the target in
+/// song playback, the control gets a dot in the automation colour and says so on hover and in its
+/// menu, since turning it then changes only the value used outside the automated range.
+pub fn automation_menu(resp: &egui::Response, target: AutomationTarget, menu: &mut AutoMenu) {
+    let by = menu.automated.iter().find(|(t, _)| *t == target).map(|(_, by)| by.clone());
+    if let Some(by) = &by {
+        let painter = resp.ctx.layer_painter(resp.layer_id);
+        painter.circle_filled(resp.rect.right_top() + vec2(-3.0, 3.0), 3.0, AUTO_COL);
+        resp.clone().on_hover_text(format!("Automated by {by}: in song playback the curve sets this value"));
+    }
+    resp.context_menu(|ui| {
+        if let Some(by) = &by {
+            ui.label(RichText::new(format!("Automated by {by}")).color(AUTO_COL).size(11.0));
+        }
+        if ui.button("Create automation clip").clicked() {
+            menu.picked = Some(target);
+            ui.close();
+        }
+    });
+}
+
+/// The first playlist track (of the shown ones) with no clip of either kind, or the last shown track.
+fn free_track(p: &Project) -> usize {
+    (0..SHOWN_TRACKS).find(|&t| !p.clips.iter().any(|c| c.track == t) && !p.auto_clips.iter().any(|c| c.track == t)).unwrap_or(SHOWN_TRACKS - 1)
+}
+
+impl App {
+    /// A control's "Create automation clip": a clip over the whole song (at least 4 bars) on a free
+    /// track, flat at the control's value, opened in the curve editor.
+    pub fn create_automation_clip(&mut self, target: AutomationTarget) {
+        self.add_automation_clip(target, 0);
+    }
+
+    /// Places an automation clip of `target` at `start` ticks on a free track and opens it.
+    pub fn add_automation_clip(&mut self, target: AutomationTarget, start: u32) {
+        if !target.can_add(&self.project) {
+            return;
+        }
+        let start = start.min(MAX_TICKS - BAR_TICKS);
+        let len = self.project.song_length_ticks().saturating_sub(start).max(4 * BAR_TICKS).min(MAX_TICKS - start);
+        let track = free_track(&self.project);
+        let value = target.current_unit(&self.project);
+        self.project.auto_clips.push(AutomationClip::flat(track, start, len, target, value));
+        self.auto_edit = Some(self.project.auto_clips.len() - 1);
+        self.auto_point_drag = None;
+        self.hint = format!("Automation clip for {} on {}", target.label(&self.project), self.project.track_names[track]);
+        self.mark();
+    }
+
+    /// The curve editor of the open automation clip: click adds a point, dragging moves one,
+    /// right-click deletes one (a curve keeps at least one point). Alt turns snapping off.
+    pub fn automation_clip_editor(&mut self, ctx: &egui::Context) {
+        let Some(ci) = self.auto_edit else { return };
+        if ci >= self.project.auto_clips.len() {
+            self.auto_edit = None;
+            self.auto_point_drag = None;
+            return;
+        }
+        let target = self.project.auto_clips[ci].target;
+        let mut open = true;
+        let mut remove = false;
+        let tlabel = target.label(&self.project);
+        let title = format!("Automation clip · {tlabel}");
+        egui::Window::new(title).id(egui::Id::new("auto_clip_editor")).open(&mut open).default_pos(pos2(360.0, 220.0)).resizable(false).show(ctx, |ui| {
+            let (track, start, len, muted) = {
+                let c = &self.project.auto_clips[ci];
+                (c.track, c.start, c.len, c.muted)
+            };
+            ui.horizontal(|ui| {
+                let bar = f64::from(BAR_TICKS);
+                ui.label(RichText::new(format!("{} · bar {} · {} bars", self.project.track_names[track], start / BAR_TICKS + 1, f64::from(len) / bar)).size(11.0).color(col::DIM));
+                if widgets::flat_button(ui, if muted { "Unmute" } else { "Mute" }, muted, 54.0, 18.0, col::RED).on_hover_text("A muted clip leaves its target alone").clicked() {
+                    self.project.auto_clips[ci].muted = !muted;
+                    self.mark();
+                }
+                if widgets::flat_button(ui, "Delete", false, 54.0, 18.0, col::RED).on_hover_text("Remove this automation clip").clicked() {
+                    remove = true;
+                }
+            });
+            let (rect, resp) = ui.allocate_exact_size(vec2(460.0, 170.0), Sense::click_and_drag());
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 3.0, col::DARKER);
+            let inner = rect.shrink2(vec2(8.0, 8.0));
+            let tick_px = inner.width() / len.max(1) as f32;
+            // beat lines, bar lines brighter
+            let mut beat = 0;
+            while beat * PPQ <= len {
+                let x = inner.left() + (beat * PPQ) as f32 * tick_px;
+                let c = if (beat * PPQ).is_multiple_of(BAR_TICKS) { col::GRID_BAR } else { col::GRID };
+                if tick_px * PPQ as f32 >= 4.0 || (beat * PPQ).is_multiple_of(BAR_TICKS) {
+                    p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0_f32, c));
+                }
+                beat += 1;
+            }
+            let x_of = |t: u32| inner.left() + t as f32 * tick_px;
+            let y_of = |v: f32| inner.bottom() - v.clamp(0.0, 1.0) * inner.height();
+            let tick_of = |x: f32| (((x - inner.left()) / tick_px).max(0.0) as u32).min(len);
+            let val_of = |y: f32| ((inner.bottom() - y) / inner.height()).clamp(0.0, 1.0);
+            // the target's own value, for reference
+            let own = target.current_unit(&self.project);
+            p.line_segment([pos2(inner.left(), y_of(own)), pos2(inner.right(), y_of(own))], Stroke::new(1.0_f32, widgets::shade(col::ACCENT, 0.5)));
+            let ac = if muted { col::DIM } else { AUTO_COLOR };
+            let pts: Vec<egui::Pos2> = self.project.auto_clips[ci].points.iter().map(|pt| pos2(x_of(pt.tick), y_of(pt.value))).collect();
+            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                let mut line = Vec::with_capacity(pts.len() + 2);
+                line.push(pos2(inner.left(), first.y));
+                line.extend_from_slice(&pts);
+                line.push(pos2(inner.right(), last.y));
+                p.add(egui::Shape::line(line, Stroke::new(2.0_f32, ac)));
+            }
+            for (k, pt) in pts.iter().enumerate() {
+                p.circle_filled(*pt, 4.5, ac);
+                p.circle_stroke(*pt, 4.5, Stroke::new(1.0_f32, if self.auto_point_drag == Some(k) { col::ACCENT } else { Color32::WHITE }));
+            }
+            // the playhead, when it is inside the clip
+            if self.song_mode && self.pos_ticks >= f64::from(start) && self.pos_ticks < f64::from(start + len) {
+                let x = inner.left() + (self.pos_ticks as f32 - start as f32) * tick_px;
+                p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5_f32, col::ACCENT));
+            }
+
+            let snap_off = ui.input(|i| i.modifiers.alt);
+            let snap = |t: u32| if snap_off { t } else { ((t + STEP_TICKS / 2) / STEP_TICKS * STEP_TICKS).min(len) };
+            let near = |pos: egui::Pos2| pts.iter().enumerate().map(|(k, q)| (k, q.distance(pos))).filter(|(_, d)| *d <= 8.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k);
+            if let Some(hp) = resp.hover_pos() {
+                let shown = near(hp).map_or(val_of(hp.y), |k| self.project.auto_clips[ci].points[k].value);
+                p.text(rect.right_top() + vec2(-6.0, 4.0), Align2::RIGHT_TOP, target.describe(shown), FontId::proportional(10.5), col::TEXT);
+            }
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let points = &mut self.project.auto_clips[ci].points;
+                if resp.secondary_clicked() {
+                    if let Some(k) = near(pos) {
+                        if points.len() > 1 {
+                            points.remove(k);
+                            self.auto_point_drag = None;
+                            self.dirty = true;
+                        }
+                    }
+                } else if resp.drag_started_by(PointerButton::Primary) || resp.clicked() {
+                    let origin = if resp.clicked() { pos } else { ui.input(|i| i.pointer.press_origin()).unwrap_or(pos) };
+                    match near(origin) {
+                        Some(k) => self.auto_point_drag = Some(k),
+                        None if points.len() < MAX_AUTO_POINTS => {
+                            let pt = AutoPoint { tick: snap(tick_of(origin.x)), value: val_of(origin.y) };
+                            let k = points.partition_point(|q| q.tick <= pt.tick);
+                            points.insert(k, pt);
+                            self.auto_point_drag = Some(k);
+                            self.dirty = true;
+                        }
+                        None => {}
+                    }
+                } else if resp.dragged_by(PointerButton::Primary) {
+                    if let Some(k) = self.auto_point_drag.filter(|&k| k < points.len()) {
+                        // a point moves between its neighbours, so the curve keeps its order
+                        let lo = if k > 0 { points[k - 1].tick } else { 0 };
+                        let hi = points.get(k + 1).map_or(len, |q| q.tick);
+                        let pt = AutoPoint { tick: snap(tick_of(pos.x)).clamp(lo, hi), value: val_of(pos.y) };
+                        if points[k] != pt {
+                            points[k] = pt;
+                            self.hint = format!("{tlabel}: {}", target.describe(pt.value));
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                self.auto_point_drag = None;
+            }
+            ui.label(RichText::new("Click: add point · Drag: move · Right-click: delete · Alt: no snap").size(10.0).color(col::DIM));
+        });
+        if remove {
+            self.project.auto_clips.remove(ci);
+            self.mark();
+            open = false;
+        }
+        if !open {
+            self.auto_edit = None;
+            self.auto_point_drag = None;
         }
     }
 }

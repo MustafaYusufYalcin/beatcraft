@@ -106,9 +106,11 @@ impl App {
         let top = rect.top() + 66.0;
         let bottom = rect.bottom() - 26.0;
         let fr = Rect::from_min_max(pos2(rect.left() + 3.0, top), pos2(rect.left() + 3.0 + 20.0, bottom));
-        if widgets::fader(ui, &mut ins.volume, FADER_UNITY, fr) {
+        let (changed, fresp) = widgets::fader_r(ui, &mut ins.volume, FADER_UNITY, fr);
+        if changed {
             self.dirty = true;
         }
+        crate::playlist::automation_menu(&fresp, AutomationTarget::MixerVolume(i), &mut self.auto_create);
         let mr = Rect::from_min_max(pos2(fr.right() + 4.0, top + 4.0), pos2(rect.right() - 5.0, bottom - 4.0));
         widgets::meter_with_hold(ui, mr, self.meters.get(i).copied().unwrap_or([0.0; 2]), self.peak_hold.get(i).copied().unwrap_or([0.0; 2]));
         // mute / solo
@@ -145,6 +147,12 @@ impl App {
         // Snapshot short names for bus/send dropdowns without borrowing `self.project.mixer` twice.
         let bus_labels: Vec<(usize, String)> =
             (1..=24usize).filter(|&b| b != i && !link_closes_loop(&self.project.mixer, i, b)).map(|b| (b, format!("{b}: {}", self.project.mixer[b].name))).collect();
+        // Sidechain sources for the compressor: every other insert that would not close a loop.
+        let sc_labels: Vec<(usize, String)> = if is_insert {
+            (1..=MIXER_INSERTS).filter(|&b| sidechain_allowed(&self.project.mixer, i, b)).map(|b| (b, format!("{b}: {}", self.project.mixer[b].name))).collect()
+        } else {
+            Vec::new()
+        };
         ui.vertical(|ui| {
             ui.set_width(312.0);
             ui.add_space(3.0);
@@ -337,6 +345,33 @@ impl App {
                             }
                         });
                         ui.label(RichText::new(label).size(8.0).color(if hcmp { col::TEXT } else { col::DIM }));
+                    });
+                }
+                // Sidechain: which insert's output drives the compressor (inserts 1..=125 only)
+                if is_insert {
+                    ui.add_enabled_ui(hcmp, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let sc_txt = ins.comp_sidechain.map(|s| format!("Ins {s}")).unwrap_or_else(|| "Self".into());
+                            egui::ComboBox::from_id_salt(("comp_sc", i))
+                                .width(58.0)
+                                .selected_text(RichText::new(sc_txt).size(10.0))
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(ins.comp_sidechain.is_none(), "Self (no sidechain)").clicked() {
+                                        ins.comp_sidechain = None;
+                                        self.dirty = true;
+                                    }
+                                    for (b, lbl) in &sc_labels {
+                                        if ui.selectable_label(ins.comp_sidechain == Some(*b), lbl).clicked() {
+                                            ins.comp_sidechain = Some(*b);
+                                            self.dirty = true;
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Compressor sidechain: another insert whose level drives this compressor");
+                            ui.label(RichText::new("SC").size(8.0).color(if hcmp { col::TEXT } else { col::DIM }));
+                        });
                     });
                 }
             });

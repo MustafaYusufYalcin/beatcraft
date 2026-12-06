@@ -34,14 +34,44 @@ swing * half a step   (swing 1.0 = 12 ticks)
 Piano-roll notes are delayed the same way if they start exactly on an odd step. Notes that start
 between steps are not moved.
 
+### Per-step pitch, pan and shift
+
+Besides its velocity, every step of a channel has three values of its own, all 0 (neutral) unless
+they are changed in the graph editor or with `step.set_param`:
+
+- **Pitch**: whole semitones from -12 to 12, added to the channel's pitch. The kick, snare, clap and
+  hats don't follow the channel's pitch; a step's pitch still tunes them (their tone and noise
+  filters move by the same ratio).
+- **Pan**: -1 (left) to 1 (right), added to the channel's pan; the sum is held to -1..1.
+- **Shift**: 0 to 0.95 of a step, a delay added after swing (0.5 = 12 ticks). A shifted step never
+  starts past the last tick of its pattern.
+
+They apply to lit steps only; piano-roll notes are not affected. Projects saved before these values
+existed open with every step neutral, so they sound the same.
+
 ### Pattern mode and song mode
 
 - **Pattern mode** loops the current pattern. Its length is its step count or the end of its last
   note, whichever is longer, rounded up to whole beats and at least one bar.
 - **Song mode** plays every clip on the playlist and loops at the end of the last clip, rounded up
-  to whole bars (at least one bar). Tracks make no difference to the sound: all clips play.
+  to whole bars (at least one bar). A muted playlist track is silent, and while any track is soloed only the soloed tracks play.
 - A clip **loops** its pattern while the clip is longer than the pattern, and **cuts** it when the
   clip is shorter: anything that would start at or after the clip's end is not played.
+
+### Automation
+
+- An **automation clip** is a curve on a playlist track that drives one control: the master volume,
+  the tempo, a channel's volume, pan or cutoff, or a mixer track's volume (and, from the command
+  line, a mixer track's filter, delay or reverb amount). Values are 0 to 1 in the control's own
+  range and are joined by straight lines; before the first point and after the last the curve holds
+  flat. Automation plays in **song mode only**.
+- The curve is read once per 64-sample block. Where two clips with the same target overlap, the one
+  added later wins; a clip wins over an automation lane. A clip on a muted playlist track does
+  nothing. Outside every clip the control has its own value again.
+- A control that automation moves shows a small purple dot, and says which clip moves it on hover
+  and in its right-click menu: turning it then changes only the value used outside the clip.
+- Tempo automation changes how fast the song plays; the WAV export follows it, and the MIDI export
+  writes it as tempo changes.
 
 ## Gain
 
@@ -125,9 +155,38 @@ after that, so a level high enough to pass the limiter is cut hard at the output
 | E-keys | Two-operator FM: a modulator at twice the note's frequency with a decaying amount |
 | 808 bass (`Sub808`) | A sine an octave below the note, with a pitch punch at the start that settles over about 25 ms, saturated with `tanh`. The `tone` setting adds drive |
 | FM bell (`Bell`) | Glassy inharmonic two-operator FM: a carrier at the note and a modulator at 3.5 times the note, whose depth decays over about 0.2 s |
+| Sampler | Plays a WAV file loaded into the channel (see below) |
 
 The `tone` setting changes the character of the drums and the detune of the saws. The `cutoff`,
-`reso` and envelope settings shape the melodic instruments.
+`reso` and envelope settings shape the melodic instruments and the Sampler; drum voices have no
+filter, so a drum channel's cutoff can't be automated.
+
+### Sampler
+
+- A Sampler channel plays a mono or stereo WAV file (8, 16, 24 or 32-bit PCM, or 32-bit float) read
+  into memory once. The project stores the path and the **root key**, never the audio.
+- The root key (default 60, C5) plays the file at its own pitch; every semitone away from it reads
+  the file 2^(1/12) times faster or slower. The file's own sample rate is converted to the engine's
+  at the same time.
+- Between two frames the value is a straight line (linear interpolation). Reading faster than one
+  frame per output sample (a key above the root, or a file at a higher rate than the device) would
+  fold the file's top octaves back down as inharmonic tones, so up to six lower **octave levels**
+  of the file are made when it loads, each low-passed by a 31-tap Blackman-windowed sinc at 0.22 of
+  its rate and kept at every other frame. A voice reads the two levels around log2 of its speed and
+  blends them.
+- The default envelope plays the file as it is while the note is held: attack 1 ms, decay 0.3 s,
+  sustain 1, release 0.3 s. The voice ends at the end of the file.
+- With the cutoff fully open (and no cutoff LFO) the file is played untouched. Below that it goes
+  through the same low-pass as the other instruments. The filter always runs, and the output glides
+  between the file and the filter over about 5 ms, as does the cutoff, so moving the cutoff across
+  the top of its range or automating it while a note sounds does not click.
+
+### LFO
+
+Every channel has one sine LFO, restarted from zero by each note. Its rate is 0.05 to 20 Hz
+(default 5 Hz) and its amount 0 to 1; at amount 0 (the default) it is off and the sound is exactly
+as without it. It moves either the **pitch**, up to 2 semitones each way at amount 1, or the
+**cutoff**, up to 3 octaves each way.
 
 ## Effects
 
@@ -145,7 +204,7 @@ The low-pass filter, echo delay and room reverb take their amounts from the trac
 | Stereo chorus | Two short delays of about 14 ms, swept by about 5 ms at 0.75 Hz with the right channel a quarter cycle apart. The `chorus` amount is the wet level, up to 65% |
 | Echo delay | A ping-pong delay with a feedback of 0.45. The delay time is a **dotted eighth note at the project tempo** (0.75 beats), at most 2 seconds. The amount is how loud the echoes are |
 | Room reverb | A small reverb made of six comb filters and two all-pass filters. The amount is the wet level |
-| Compressor | A feed-forward compressor with a hard knee. A stereo-linked peak detector feeds an envelope follower: the envelope rises at the attack time and falls at the release time. Above the threshold each dB of overshoot on the envelope leaves 1/ratio dB, and the makeup gain is added after that. The track's five `comp_*` settings set it; the slot's mix blends the result with the dry signal |
+| Compressor | A feed-forward compressor with a hard knee. A stereo-linked peak detector feeds an envelope follower: the envelope rises at the attack time and falls at the release time. Above the threshold each dB of overshoot on the envelope leaves 1/ratio dB, and the makeup gain is added after that. The track's five `comp_*` settings set it; the slot's mix blends the result with the dry signal. With a **sidechain** source (`comp_sidechain`), the detector hears that other insert's output instead of its own track, so a kick can duck a pad; the source is always processed before the track it keys. An envelope that has decayed below 10^-9 is set to exactly 0 |
 | Soft limiter | `tanh` rounds off peaks smoothly at its place in the slot order. Master has one by default |
 
 ## WAV export

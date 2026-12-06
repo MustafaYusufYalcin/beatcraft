@@ -1,6 +1,6 @@
 # Command Reference
 
-BeatCraft has 28 commands. The `beatcraft-cli run` program, the MCP `execute` and `batch` tools
+BeatCraft has 43 commands. The `beatcraft-cli run` program, the MCP `execute` and `batch` tools
 and (for `song.export_wav`) `beatcraft-cli render` all run the same commands. Parameters are a JSON
 object; results are a JSON object.
 
@@ -63,6 +63,7 @@ beatcraft-cli run beat.json project.new '{"template": "demo"}'
       "mute": false,
       "name": "Kick",
       "pan": 0.0,
+      "solo": false,
       "volume": 0.800000011920929
     },
     {
@@ -74,8 +75,11 @@ beatcraft-cli run beat.json project.new '{"template": "demo"}'
 ### project.info
 
 Summary of the project. No parameters. Result fields: `name`, `tempo`, `swing`, `channels` (index,
-name, kind, volume, pan, mute, insert), `patterns` (index, name, steps, `bars`, `lit_steps`,
-`notes`), `clips` (index, pattern, track, `bar`, `bars`), `song_bars`, `metronome` and `count_in_bars`. `bars` of a pattern is
+name, kind, volume, pan, mute, solo, insert), `patterns` (index, name, steps, `bars`, `lit_steps`,
+`notes`), `clips` (index, pattern, track, `bar`, `bars`, `muted`), `markers` (index, `bar`, name),
+`tracks` (index, name, mute, solo; only the playlist tracks that are renamed, muted or soloed),
+`automation_clips` (see [automation.set_points](#automationset_points)),
+`song_bars`, `metronome` and `count_in_bars`. `bars` of a pattern is
 its length in bars (it can be fractional, for example 1.25); a clip's `bar` is its first bar
 (whole number, counted from 0) and its `bars` its length. Over MCP the same summary comes from
 `inspect_project`.
@@ -94,6 +98,7 @@ beatcraft-cli run beat.json project.info
       "mute": false,
       "name": "Kick",
       "pan": 0.0,
+      "solo": false,
       "volume": 0.800000011920929
     },
     {
@@ -165,7 +170,7 @@ of the same instrument is named "Kick 2", "Kick 3" and so on.
 
 | Parameter | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `kind` | string | yes | | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Sub808`, `Lead`, `Pad`, `Pluck`, `Keys` or `Bell`. Case, spaces, hyphens and underscores are ignored, so `open-hat` works. The display labels (`Hat`, `Open hat`, `Sub bass`, `808 bass`, `Saw lead`, `Warm pad`, `E-keys`, `FM bell`) work too |
+| `kind` | string | yes | | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Sub808`, `Lead`, `Pad`, `Pluck`, `Keys`, `Bell` or `Sampler` (silent until a file is loaded with `channel.load_sample`). Case, spaces, hyphens and underscores are ignored, so `open-hat` works. The display labels (`Hat`, `Open hat`, `Sub bass`, `808 bass`, `Saw lead`, `Warm pad`, `E-keys`, `FM bell`) work too |
 
 Result: `{"channel": index, "name": …, "insert": …}`. Errors: ``missing `kind` ``,
 ``unknown instrument `x` `` (shown lower-cased with spaces and hyphens removed).
@@ -214,9 +219,26 @@ beatcraft-cli run beat.json channel.remove '{"channel": 3}'
 | `pan` | number | no | unchanged | Clamped to -1 (left) to 1 (right) |
 | `pitch` | number | no | unchanged | Semitones, clamped to -24 to 24. It transposes the melodic instruments and the tom; the other drum sounds ignore it |
 | `mute` | boolean | no | unchanged | |
+| `solo` | boolean | no | unchanged | While any channel is soloed, only the soloed channels play. Several channels can be soloed at once. A soloed channel that is also muted stays silent |
 | `insert` | number | no | unchanged | Mixer track, clamped to 0 to 125 (0 is Master; a negative number becomes 0) |
+| `lfo_rate` | number | no | unchanged | LFO speed in Hz, 0.05 to 20 (a new channel starts at 5). Out of range is an error |
+| `lfo_amount` | number | no | unchanged | LFO depth, 0 to 1. 0 (the default) turns the LFO off. Out of range is an error |
+| `lfo_target` | string | no | unchanged | `pitch` (up to 2 semitones each way at amount 1) or `cutoff` (up to 3 octaves each way). Case is ignored |
+| `root_key` | number | no | unchanged | 0 to 127: the key that plays the channel's sample at its own pitch. Needs a loaded sample |
 
-Result: `{"channel", "name", "volume", "pan", "pitch", "mute", "insert"}` with the stored values.
+The LFO is a sine that starts from zero on every note. Pitch moves every tonal instrument, the
+sampler, and the kick, snare and tom; the hats and clap are noise and do not change. Cutoff moves
+the channel filter of the tonal instruments and the sampler; the drums have no channel filter.
+
+Result: `{"channel", "name", "volume", "pan", "pitch", "mute", "solo", "insert", "lfo", "sample"}`
+with the stored values. `lfo` is `{"rate", "amount", "target"}`; `sample` is `null` or the object that
+`channel.load_sample` returns. Errors: `` `lfo_rate` must be a number from 0.05 to 20 `` (the same
+form for `lfo_amount`), ``unknown lfo_target `x` (pitch or cutoff)``, `` `root_key` must be a whole
+number from 0 to 127 (60 = C5) ``, and `channel N has no sample: load one with channel.load_sample
+first`. When one of these fails nothing is changed.
+
+Channel solo works in the rack, in song playback and in exports. In the app, right-clicking a
+channel's LED solos that channel alone; the command sets one channel's flag and leaves the others.
 
 ```sh
 beatcraft-cli run beat.json channel.set '{"channel": 0, "name": "Big Kick", "volume": 0.9, "pan": -0.2}'
@@ -226,11 +248,135 @@ beatcraft-cli run beat.json channel.set '{"channel": 0, "name": "Big Kick", "vol
 {
   "channel": 0,
   "insert": 1,
+  "lfo": {
+    "amount": 0.0,
+    "rate": 5.0,
+    "target": "pitch"
+  },
   "mute": false,
   "name": "Big Kick",
   "pan": -0.20000000298023224,
   "pitch": 0.0,
+  "sample": null,
+  "solo": false,
   "volume": 0.8999999761581421
+}
+```
+
+### channel.clone
+
+Copies a channel's instrument, sound settings (volume, pan, pitch, envelope and filter), colour and
+mixer track to a new channel right below it, named "<name> copy". The copy has no steps or notes in
+any pattern, and it is not soloed (its mute is copied). The channels below move down one index,
+together with their steps, notes and automation lanes.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `channel` | number | yes | | Must exist |
+
+Result: `{"channel": index of the copy, "name", "kind", "insert", "channels": new count}`. Error:
+the shared `channel N doesn't exist` form.
+
+```sh
+beatcraft-cli run beat.json channel.clone '{"channel": 0}'
+```
+
+```json
+{
+  "channel": 1,
+  "channels": 5,
+  "insert": 1,
+  "kind": "Kick",
+  "name": "Kick copy"
+}
+```
+
+### channel.move
+
+Moves a channel to another position in the rack. Its steps and notes in every pattern and its
+automation lanes go with it, so the song sounds the same. The channels in between shift by one.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `channel` | number | yes | | The channel to move. Must exist |
+| `to` | number | yes | | Its new index. Must be an existing index (0 to the channel count minus 1) |
+
+Result: `{"channel": new index, "name", "order": channel names from first to last}`. Errors: the
+shared `channel N doesn't exist` form, and `position N doesn't exist (there are M)` for `to`. A
+refused move changes nothing. In the app, drag a channel's name up or down, or use Move up and Move
+down in its menu.
+
+The example starts from an empty project after the `channel.clone` above.
+
+```sh
+beatcraft-cli run beat.json channel.move '{"channel": 3, "to": 0}'
+```
+
+```json
+{
+  "channel": 0,
+  "name": "Hat",
+  "order": [
+    "Hat",
+    "Kick",
+    "Kick copy",
+    "Clap",
+    "Snare"
+  ]
+}
+```
+
+### channel.load_sample
+
+Reads a WAV file and makes the channel a Sampler that plays it. PCM files at 8, 16, 24 or 32 bits
+and 32-bit float files are read, mono or stereo, at 1 kHz to 384 kHz, up to 16,000,000 frames.
+The audio is kept in memory; the project file saves the full path and the root key, not the audio,
+and reads the file again when the project is opened. If the file is missing or unreadable then,
+the project still opens: the channel is silent and `project.info` shows the reason in its
+`sample.error`.
+
+The root key plays the file at its own pitch; other keys play it faster or slower (linear
+interpolation), so an octave up plays it twice as fast and ends in half the time. The channel's
+envelope, filter, volume, pan, pitch and LFO apply. With the filter fully open (the default) and no
+cutoff LFO the file is not filtered. A channel that was another instrument takes the Sampler's
+envelope (instant attack, full sustain, 0.3 s release) and keeps its LFO. A channel still named
+after its instrument (or after its previous file) is renamed after the file.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `channel` | number | yes | | Must exist |
+| `path` | string | yes | | A `.wav` file. A relative path is read from the current folder and saved as a full path |
+| `root_key` | number | no | 60 (C5) | 0 to 127. Out of range is an error |
+
+Result: `{"channel", "kind": "Sampler", "name", "sample"}`, where `sample` is `{"path", "file",
+"root_key", "root_name", "loaded", "error", "frames", "rate", "stereo", "seconds"}`. Errors:
+``missing `path` ``, `<path>: file not found`, `<path>: not a WAV file we can read (…)`,
+`unsupported sample format`, `only mono or stereo files can be loaded`, `too long`, and the
+`root_key` error of `channel.set`. When the file cannot be read the channel is not changed. A
+confined MCP server (see [MCP Setup](MCP-Setup)) reads samples only inside its read roots, both
+here and when it opens a project.
+
+```sh
+beatcraft-cli run beat.json channel.load_sample '{"channel": 0, "path": "loop.wav"}'
+```
+
+```json
+{
+  "channel": 0,
+  "kind": "Sampler",
+  "name": "loop",
+  "sample": {
+    "error": null,
+    "file": "loop.wav",
+    "frames": 44100,
+    "loaded": true,
+    "path": "/home/you/beats/loop.wav",
+    "rate": 44100,
+    "root_key": 60,
+    "root_name": "C5",
+    "seconds": 1.0,
+    "stereo": true
+  }
 }
 ```
 
@@ -405,6 +551,42 @@ beatcraft-cli run beat.json step.fill '{"pattern": 0, "channel": 2, "every": 4, 
 }
 ```
 
+### step.set_param
+
+Sets a step's own pitch, pan or shift, on one step, a range of steps or the whole channel. These
+values sit beside the step's velocity (see [Sound Engine](Sound-Engine)); all are 0 in a new step.
+They only play on lit steps.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `pattern` | number | yes | | Must exist |
+| `channel` | number | yes | | Must exist |
+| `param` | string | yes | | `pitch`, `pan` or `shift`; anything else is an error |
+| `value` | number | yes | | `pitch`: semitones, rounded and clamped to -12 to 12. `pan`: clamped to -1 (left) to 1 (right). `shift`: start delay as a fraction of a step, clamped to 0 to 0.95 |
+| `step` | number | no | | One step. Must be inside the pattern; otherwise an error. Takes the place of `from` and `to` |
+| `from` | number | no | 0 | First step of the range. Must be inside the pattern |
+| `to` | number | no | last step | Last step of the range. Must be inside the pattern and not before `from` |
+
+Out-of-range values are clamped, the same way `step.set` clamps velocity; a step outside the
+pattern is an error. Result: `{"pattern", "channel", "param", "from", "to", "value"` (after
+clamping)`, "values": [that value for every step of the channel]}`.
+
+```sh
+beatcraft-cli run beat.json step.set_param '{"pattern": 0, "channel": 2, "param": "shift", "value": 0.3, "from": 1, "to": 3}'
+```
+
+```json
+{
+  "channel": 2,
+  "from": 1,
+  "param": "shift",
+  "pattern": 0,
+  "to": 3,
+  "value": 0.3,
+  "values": [0.0, 0.3, 0.3, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+```
+
 ### note.add
 
 Adds a piano-roll note. Notes are kept in order of creation, and the pattern grows to the next
@@ -437,7 +619,8 @@ beatcraft-cli run beat.json note.add '{"pattern": 0, "channel": 4, "key": 36, "s
 
 ### note.clear
 
-Removes all notes and clears all steps of a channel in a pattern.
+Removes all notes and clears all steps of a channel in a pattern, and puts the steps' pitch, pan and
+shift (see `step.set_param`) back to neutral.
 
 | Parameter | Type | Required | Default | Notes |
 |---|---|---|---|---|
@@ -592,6 +775,180 @@ beatcraft-cli run beat.json clip.duplicate '{"index": 0}'
 }
 ```
 
+### clip.set
+
+Mutes or unmutes one playlist clip. A muted clip stays where it is, drawn dimmed in the playlist,
+and is silent in song playback and in exports.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | number | yes | | Position in the clips list |
+| `muted` | boolean | yes | | `true` mutes, `false` unmutes |
+
+Result: `{"clip", "muted"}`. Errors: the shared `clip N doesn't exist` form, ``missing `muted` (true
+or false)`` when it is absent, and ``muted` must be true or false`` for another type.
+
+```sh
+beatcraft-cli run beat.json clip.set '{"index": 0, "muted": true}'
+```
+
+```json
+{
+  "clip": 0,
+  "muted": true
+}
+```
+
+### track.set
+
+Mutes, solos or renames a playlist track. A muted track's clips are silent. While any track is
+soloed, only the clips on soloed tracks play; a soloed track that is also muted stays silent. This
+works in song playback and in exports, and is separate from the mixer's mute and solo. In the app,
+click a track's LED to mute it and right-click it to solo that track alone.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `track` | number | yes | | 0 to 499 |
+| `mute` | boolean | no | unchanged | |
+| `solo` | boolean | no | unchanged | Sets this track's flag only; other soloed tracks stay soloed |
+| `name` | string | no | unchanged | Spaces at the ends are removed; it can't be empty |
+
+At least one of `mute`, `solo` and `name` is needed. Result: `{"track", "name", "mute", "solo"}`.
+Errors: the shared `track N doesn't exist` form, ``track.set needs `mute`, `solo` or `name` ``,
+`the track name can't be empty`, ``mute` must be true or false`` (or `solo`) and ``name` must be
+text``. A refused command changes nothing.
+
+```sh
+beatcraft-cli run beat.json track.set '{"track": 0, "name": "Drums", "solo": true}'
+```
+
+```json
+{
+  "mute": false,
+  "name": "Drums",
+  "solo": true,
+  "track": 0
+}
+```
+
+### automation.add
+
+Places an automation clip on a playlist track. An automation clip holds a curve and a target. While
+the song plays over the clip, the curve sets the target; where no automation clip covers the
+playhead, the target keeps its own value. The new curve starts flat at the target's current value
+(two points, at the clip's start and end). Automation clips only act in song mode.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `track` | number | yes | | 0 to 499; otherwise an error |
+| `bar` | number | yes | | First bar, a whole number from 0 to 1000; fractions and negative numbers are refused |
+| `bars` | number | no | 4 | Length in bars, above 0; cut down to a whole tick (1/384 of a bar) |
+| `target` | text | yes | | What the curve moves, see below |
+
+Targets:
+
+| `target` | What it moves | Curve 0 to 1 means |
+|---|---|---|
+| `master.volume` | The master volume | The fader position, as `mixer.set` `volume` (0.8 is 0 dB) |
+| `tempo` | The song tempo | 20 BPM to 400 BPM, in a straight line |
+| `channel.<n>.volume` | Channel `n`'s volume | The channel volume, as `channel.set` `volume` |
+| `channel.<n>.pan` | Channel `n`'s pan | Hard left to hard right; 0.5 is centred |
+| `channel.<n>.cutoff` | The filter cutoff of channel `n`'s instrument; refused for a drum channel, whose voices have no filter | Closed to open |
+| `mixer.<n>.volume` | Mixer track `n`'s fader (0 is Master) | The fader position |
+
+`mixer.<n>.cutoff`, `mixer.<n>.delay` and `mixer.<n>.reverb` are accepted too, for the amounts of
+those effects. When two automation clips cover the playhead with the same target, the one added
+later wins. A clip on a muted playlist track does nothing. Automation clips also count towards the
+song's length.
+
+Result: `{"clip": index, "target", "value": the starting value, "len_ticks", "song_bars"}`. Errors:
+``unknown automation target `x` (use master.volume, tempo, …)`` for a name it does not know,
+`channel 9 doesn't exist (there are 4)` for a missing channel,
+`` `channel.0.cutoff`: a drum channel has no filter, so its cutoff can't be automated ``, `the mixer has no track for …` for a
+mixer track past 126, `` `bars` must be a number above 0 ``, and `the playlist ends at bar 1000`.
+A refused add adds nothing.
+
+```sh
+beatcraft-cli run beat.json automation.add '{"track": 1, "bar": 0, "bars": 1, "target": "master.volume"}'
+```
+
+```json
+{
+  "clip": 0,
+  "len_ticks": 384,
+  "song_bars": 1,
+  "target": "master.volume",
+  "value": 0.800000011920929
+}
+```
+
+### automation.set_points
+
+Replaces the curve of an automation clip. Between points the value moves in a straight line; before
+the first point and after the last it holds.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `clip` | number | yes | | Position in the automation clips list |
+| `points` | list | yes | | 1 to 4096 points, each `{"tick", "value"}` or `[tick, value]`, in any order (they are sorted) |
+
+`tick` is a whole number of ticks from the clip's start, 0 to the clip's length (96 per beat, 384
+per bar). `value` is 0 to 1. Any point out of range refuses the whole list, for example
+``point 0: `tick` must be a whole number from 0 to the clip's length (384)``; a refused curve
+changes nothing.
+
+Result: the clip, as listed in `project.info` under `automation_clips`: `{"clip", "track",
+"target", "bar", "bars", "len_ticks", "muted", "points"}`.
+
+The example starts from the clip of the `automation.add` example: the master volume rises from
+silence to full over the bar.
+
+```sh
+beatcraft-cli run beat.json automation.set_points '{"clip": 0, "points": [{"tick": 0, "value": 0.0}, {"tick": 384, "value": 1.0}]}'
+```
+
+```json
+{
+  "bar": 0.0,
+  "bars": 1.0,
+  "clip": 0,
+  "len_ticks": 384,
+  "muted": false,
+  "points": [
+    {
+      "tick": 0,
+      "value": 0.0
+    },
+    {
+      "tick": 384,
+      "value": 1.0
+    }
+  ],
+  "target": "master.volume",
+  "track": 1
+}
+```
+
+### automation.remove
+
+Removes an automation clip. Later clips move down one place in the list.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `clip` | number | yes | | Position in the automation clips list |
+
+Result: `{"automation_clips": how many are left}`.
+
+```sh
+beatcraft-cli run beat.json automation.remove '{"clip": 0}'
+```
+
+```json
+{
+  "automation_clips": 0
+}
+```
+
 ### mixer.set
 
 | Parameter | Type | Required | Default | Notes |
@@ -615,10 +972,11 @@ beatcraft-cli run beat.json clip.duplicate '{"index": 0}'
 | `comp_attack` | number | no | unchanged | Attack in milliseconds, **rejected** unless it is from 0.1 to 200 |
 | `comp_release` | number | no | unchanged | Release in milliseconds, **rejected** unless it is from 5 to 1000 |
 | `comp_makeup` | number | no | unchanged | Makeup gain in dB, **rejected** unless it is from 0 to 24 |
+| `comp_sidechain` | number or null | no | unchanged | Sidechain source of the compressor: another insert from 1 to 125 whose output (after its fader, even while muted) drives the compressor instead of this track's own level, or `null` to key from the track itself. Only on inserts 1 to 125. **Rejected** when it is neither a number nor `null`, when it is not another insert from 1 to 125, or when it would close a loop (the source must be processed first, so a source that this track feeds through OUT, SEND or another sidechain is refused, counting a `route_to` or `send_to` given in the same call). Needs the compressor loaded |
 | `mute` | boolean | no | unchanged | |
 | `solo` | boolean | no | unchanged | Solo on Master is stored but does nothing |
 
-Result: `{"insert", "name", "volume_db", "pan", "mute", "solo", "route_to", "send_to"}`. `volume_db` is `null` when the
+Result: `{"insert", "name", "volume_db", "pan", "mute", "solo", "route_to", "send_to", "comp_sidechain"}`. `volume_db` is `null` when the
 fader is at 0. Numbers are stored as 32-bit floats and printed as their nearest 64-bit value, so
 `-0.3` can appear as `-0.30000001192092896`. The effect amounts are stored but not repeated in the result.
 
@@ -739,6 +1097,104 @@ beatcraft-cli run beat.json transport.set_loop '{"from_bar": 0, "to_bar": 4}'
 }
 ```
 
+### marker.add
+
+Adds a named time marker at the start of a bar. Markers are kept sorted by bar, so indexes can shift
+when one is added or moved; a new marker goes after any marker already at its bar. The playlist draws
+them as flags on the ruler, and their right-click menu sets the loop from one marker to the next.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `bar` | integer | yes | | Bar counted from 0. 1000 is taken as 999, the song's last bar |
+| `name` | string | no | `Marker N` | Trimmed and cut to 48 characters |
+
+Result: `{"marker", "bar", "name", "markers"}`, where `marker` is the new marker's index and `markers` the
+count. Errors: ``missing `bar` ``, ``must be a whole number of bars from 0 to 1000``, ``the marker name
+can't be empty``, ``name` must be text``, and `a project holds at most 999 markers`.
+
+```sh
+beatcraft-cli run beat.json marker.add '{"bar": 8, "name": "Chorus"}'
+```
+
+```json
+{
+  "bar": 8,
+  "marker": 0,
+  "markers": 1,
+  "name": "Chorus"
+}
+```
+
+### marker.rename
+
+Renames a time marker.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | integer | yes | | The marker, as listed by `project.info` |
+| `name` | string | yes | | Trimmed and cut to 48 characters |
+
+Result: `{"marker", "bar", "name"}`. Errors: `marker N doesn't exist`, ``missing `name` `` and `the marker
+name can't be empty`.
+
+```sh
+beatcraft-cli run beat.json marker.rename '{"index": 0, "name": "Drop"}'
+```
+
+```json
+{
+  "bar": 8,
+  "marker": 0,
+  "name": "Drop"
+}
+```
+
+### marker.move
+
+Moves a time marker to another bar. The list is sorted again, and the result gives the marker's new index.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | integer | yes | | The marker, as listed by `project.info` |
+| `bar` | integer | yes | | Bar counted from 0. 1000 is taken as 999 |
+
+Result: `{"marker", "bar", "name"}`. Errors: `marker N doesn't exist`, ``missing `bar` `` and ``must be a
+whole number of bars from 0 to 1000``.
+
+```sh
+beatcraft-cli run beat.json marker.move '{"index": 0, "bar": 16}'
+```
+
+```json
+{
+  "bar": 16,
+  "marker": 0,
+  "name": "Drop"
+}
+```
+
+### marker.remove
+
+Removes a time marker.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | integer | yes | | The marker, as listed by `project.info` |
+
+Result: `{"removed", "markers"}`: the removed marker's name and the count left. Error: `marker N doesn't
+exist (there are M)`.
+
+```sh
+beatcraft-cli run beat.json marker.remove '{"index": 0}'
+```
+
+```json
+{
+  "markers": 0,
+  "removed": "Drop"
+}
+```
+
 ### song.export_wav
 
 Renders the song to a stereo WAV file, playing the arrangement once from the start and adding a
@@ -783,6 +1239,71 @@ beatcraft-cli run beat.json song.export_wav '{"path": "loop-48k-24.wav", "use_lo
 }
 ```
 
+### song.export_midi
+
+Writes the song, or one pattern, as a type 1 Standard MIDI File at 96 ticks per quarter note (the
+project's own timebase, so no position is rounded). An existing file is overwritten.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `path` | string | yes | | Where to write the file. The folder must exist |
+| `pattern` | integer | no | | Write this pattern once from its start instead of the song |
+
+The file holds a first track with the project name, a 4/4 time signature and the tempo, then one
+track per channel, in channel order and named after the channel. For the song, tempo automation (clips
+and lanes on `tempo`) is written as tempo changes: the curve is read every 1/32 note and a new tempo
+event is written wherever it moves. A pattern export plays no automation, as pattern playback doesn't,
+so it keeps the project tempo. Piano-roll notes keep their key, start, length and velocity (velocity
+0..1 becomes 1..127). Lit steps are written as the sequencer plays them, one step long with the step's
+velocity: on key 60 (C5) plus the step's own pitch, and delayed by the step's own shift (never past the
+pattern's last tick). On a drum channel the key stays 60, since on MIDI channel 10 the key picks the
+drum. Drum channels are written on MIDI channel 10, the others in turn on channels 1 to 16 without 10.
+For the song, every clip is written as the playlist plays it (a clip longer than its pattern repeats
+it, starting at the clip's offset). What playback doesn't hear is left out: muted notes and clips,
+muted playlist tracks, every track that is not soloed while any is, muted channels, and every channel
+that is not soloed while any is. A channel left out keeps its empty track. Swing is a playback setting
+and is not written.
+
+Result: `{"path", "pattern", "tracks", "ppq": 96, "bytes"}`. Errors: ``missing `path` ``,
+``the playlist is empty: add clips first, or export one pattern`` (song export without clips),
+`pattern N doesn't exist (there are M)`, `could not write <path>: <reason>` and
+`a note is too far into the song for a MIDI file`.
+
+```sh
+beatcraft-cli run beat.json song.export_midi '{"path": "beat.mid"}'
+beatcraft-cli run beat.json song.export_midi '{"path": "pattern1.mid", "pattern": 0}'
+```
+
+### song.import_midi
+
+Reads a type 0 or type 1 Standard MIDI File into one new pattern, named `MIDI <n>`. Every track and
+MIDI channel that holds notes becomes a new channel, named after the track when it has a name. The file's
+division is converted to 96 ticks per quarter note, rounding each start and end to the nearest tick;
+nothing is snapped to steps. A note keeps its key and velocity (1..127 becomes 0..1, at least 0.05) and is at
+least one tick long. A note with no note-off ends where its track ends.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `path` | string | yes | | The file to read |
+| `set_tempo` | boolean | no | `false` | `true` also sets the project tempo from the file's first tempo, rounded to 0.01 BPM and clamped to 20..400 BPM |
+
+Only notes (and, with `set_tempo`, the first tempo) are read: program changes, controllers, pitch bend
+and other events are ignored. The instrument of a new channel: on MIDI channel 10, the drum named by its
+most common key in the General MIDI percussion map (35/36 Kick, 38/40 Snare, 39 Clap, 42/44 Hi-hat,
+46 Open hat, 41 to 50 Tom, anything else Kick); on other channels Bass when the middle key is below 48,
+otherwise Keys. Notes past the 1000-bar limit are dropped.
+
+Result: `{"pattern", "name", "channels": [new channel indexes], "notes", "division": the file's ticks per
+quarter note, "file_tempo": BPM or null, "tempo", "tempo_set", "pattern_bars"}`. Errors: ``missing `path` ``,
+`could not read <path>: <reason>`, `not a MIDI file: <reason>`, `the file has no notes`,
+`type 2 MIDI files (separate songs in one file) are not supported`, `files timed in SMPTE frames are not supported; ...`,
+``` `set_tempo` must be true or false ```, `the file is larger than 16 MB`, `a project holds at most 999 patterns` and
+`the file has N parts; at most 64 can be imported at once`. A refused import changes nothing.
+
+```sh
+beatcraft-cli run beat.json song.import_midi '{"path": "melody.mid", "set_tempo": true}'
+```
+
 ## The beatcraft-cli program
 
 ```
@@ -797,7 +1318,7 @@ beatcraft-cli --version
 ```
 
 - **`list`** prints a JSON array of `{"id", "params", "help"}` objects, one per command, in the
-  order of this page. The ids are the 28 headings above.
+  order of this page. The ids are the 43 headings above.
 - **`run`** loads the project file, runs one command, and saves the file again, pretty-printed,
   after every command that succeeds. If the file does not exist `run` starts from an empty
   project and creates the file. The JSON parameters are optional (`{}` is used) and must be one

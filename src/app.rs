@@ -1,6 +1,6 @@
 //! Main window: menu, transport toolbar, browser, and window management.
 
-use crate::edit::{self, History, Selection, Snap};
+use crate::edit::{self, FollowView, History, Selection, Snap};
 use crate::engine::{self, Cmd, SharedRef};
 use crate::model::*;
 use crate::store;
@@ -41,11 +41,34 @@ pub enum NoteDrag {
 
 #[derive(Clone, PartialEq)]
 pub enum ClipDrag {
-    Move { anchor: usize, grab_ticks: f32, grab_track: i64, orig: Vec<(usize, Clip)> },
-    Resize { idx: usize },
-    Marquee { from: egui::Pos2 },
-    Slice { from: egui::Pos2 },
-    LoopSelect { from_tick: u32 },
+    Move {
+        anchor: usize,
+        grab_ticks: f32,
+        grab_track: i64,
+        orig: Vec<(usize, Clip)>,
+    },
+    Resize {
+        idx: usize,
+    },
+    Marquee {
+        from: egui::Pos2,
+    },
+    Slice {
+        from: egui::Pos2,
+    },
+    LoopSelect {
+        from_tick: u32,
+    },
+    /// Moving automation clip `idx`, grabbed `grab_ticks` after its start and `grab_track` rows below its track.
+    AutoMove {
+        idx: usize,
+        grab_ticks: f32,
+        grab_track: i64,
+    },
+    /// Dragging the end of automation clip `idx`.
+    AutoResize {
+        idx: usize,
+    },
 }
 
 /// Which editor the edit shortcuts (copy, paste, delete, arrows) act on.
@@ -87,6 +110,20 @@ impl Default for ExportPick {
     }
 }
 
+/// The MIDI windows (FILE, Export MIDI and Import MIDI); the browser build has neither.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Default)]
+pub struct MidiUi {
+    pub show_export: bool,
+    /// Export the current pattern instead of the song.
+    pub pattern_only: bool,
+    pub show_import: bool,
+    /// The file to import, typed or picked from the projects folder.
+    pub import_path: String,
+    /// Take the file's first tempo as the project tempo.
+    pub use_tempo: bool,
+}
+
 /// A request to replace the current project, held while the unsaved-changes prompt is open.
 #[derive(Clone)]
 pub enum Switch {
@@ -120,15 +157,26 @@ pub struct App {
     pub show_mixer: bool,
     pub show_browser: bool,
     pub show_channel: bool,
+    /// The path typed in the channel settings window's "Load sample…" row, and whether the row is open.
+    pub sample_path: String,
+    pub sample_path_open: bool,
     pub show_help: bool,
     pub show_open: bool,
     pub show_export: bool,
     pub export_pick: ExportPick,
+    pub midi: MidiUi,
     pub selected_channel: usize,
     pub selected_insert: usize,
     pub current_pattern: usize,
     pub song_mode: bool,
     pub playing: bool,
+    /// Follow playhead: while playing, the playlist (song mode) and the piano roll (pattern mode)
+    /// turn a page when the playhead reaches the right edge. A view preference, not project data.
+    pub follow_playhead: bool,
+    /// The user scrolled a following view by hand; following waits for the next play.
+    pub follow_paused: bool,
+    pub follow_playlist: FollowView,
+    pub follow_piano: FollowView,
     /// The count-in length the CNT button turns back on with (1, 2 or 4 bars).
     pub count_in_pick: u8,
     pub recording: bool,
@@ -147,6 +195,8 @@ pub struct App {
     pub device: String,
     // editors
     pub show_graph: bool,
+    /// The per-step value the graph editor under the channel rack shows and draws.
+    pub graph_param: StepParam,
     pub step_paint: Option<(usize, f32)>,
     pub piano_tool: PianoTool,
     pub piano_scale: edit::Scale,
@@ -161,10 +211,21 @@ pub struct App {
     pub show_automation: bool,
     pub selected_auto: usize,
     pub auto_drag: Option<(usize, usize)>,
+    /// The automation right-click menus of the controls: what was picked this frame, and which
+    /// targets automation moves (refreshed each frame, so a control can show it).
+    pub auto_create: crate::playlist::AutoMenu,
+    /// The automation clip open in the curve editor.
+    pub auto_edit: Option<usize>,
+    /// The curve-editor point being dragged.
+    pub auto_point_drag: Option<usize>,
     pub note_drag: Option<NoteDrag>,
     pub last_note_len: u32,
     pub piano_zoom: f32,
     pub clip_drag: Option<ClipDrag>,
+    /// The playlist marker being renamed, by index.
+    pub renaming_marker: Option<usize>,
+    /// The playlist marker being dragged and the bar it would land on.
+    pub marker_drag: Option<(usize, u32)>,
     pub bar_px: f32,
     pub hint: String,
     // editing
@@ -222,15 +283,22 @@ impl App {
             show_mixer: true,
             show_browser: true,
             show_channel: false,
+            sample_path: String::new(),
+            sample_path_open: false,
             show_help: false,
             show_open: false,
             show_export: false,
             export_pick: ExportPick::default(),
+            midi: MidiUi::default(),
             selected_channel: 4,
             selected_insert: 5,
             current_pattern: 0,
             song_mode: true,
             playing: false,
+            follow_playhead: true,
+            follow_paused: false,
+            follow_playlist: FollowView::default(),
+            follow_piano: FollowView::default(),
             count_in_pick: 1,
             recording: false,
             counting_in: false,
@@ -245,6 +313,7 @@ impl App {
             audio_ok: false,
             device: String::new(),
             show_graph: false,
+            graph_param: StepParam::Velocity,
             step_paint: None,
             piano_tool: PianoTool::Draw,
             piano_scale: edit::Scale::Minor,
@@ -258,10 +327,15 @@ impl App {
             show_automation: false,
             selected_auto: 0,
             auto_drag: None,
+            auto_create: Default::default(),
+            auto_edit: None,
+            auto_point_drag: None,
             note_drag: None,
             last_note_len: STEP_TICKS * 2,
             piano_zoom: 1.0,
             clip_drag: None,
+            renaming_marker: None,
+            marker_drag: None,
             bar_px: 64.0,
             hint: "Welcome! Press Space to play the demo song.".into(),
             history,
@@ -334,6 +408,10 @@ impl App {
                         self.rack_drag = None;
                         self.note_drag = None;
                         self.clip_drag = None;
+                        self.renaming_marker = None;
+                        self.marker_drag = None;
+                        // the clip indexes may have changed under the curve editor
+                        self.close_auto_editor();
                         self.send(Cmd::Panic);
                         self.mark();
                         self.hint = if a == EditAction::Undo { "Undo".into() } else { "Redo".into() };
@@ -597,6 +675,10 @@ impl App {
             self.flush_recording_notes();
         }
         self.playing = !self.playing;
+        if self.playing {
+            // a hand scroll pauses following only until the next play
+            self.follow_paused = false;
+        }
         if let Ok(mut s) = self.shared.lock() {
             s.playing = self.playing;
         }
@@ -609,6 +691,27 @@ impl App {
         } else {
             "Paused".into()
         };
+    }
+
+    pub fn toggle_follow(&mut self) {
+        self.follow_playhead = !self.follow_playhead;
+        self.follow_paused = false;
+        self.hint = if self.follow_playhead { "Follow playhead on".into() } else { "Follow playhead off".into() };
+    }
+
+    /// Whether the playlist (`song` true) or the piano roll follows the playhead this frame.
+    pub fn following(&self, song: bool) -> bool {
+        self.follow_playhead && !self.follow_paused && self.playing && self.song_mode == song
+    }
+
+    /// Records how a following view was drawn, and pauses following if it was scrolled by hand.
+    pub fn follow_observe(&mut self, song: bool, asked: Option<f32>, scroll: f32, view_w: f32, content_w: f32) {
+        let active = self.following(song);
+        let view = if song { &mut self.follow_playlist } else { &mut self.follow_piano };
+        if view.observe(active, asked, scroll, view_w, content_w) {
+            self.follow_paused = true;
+            self.hint = "Follow playhead paused until the next play".into();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -812,9 +915,20 @@ impl App {
         self.clip_sel.clear();
         self.note_drag = None;
         self.clip_drag = None;
+        self.renaming_marker = None;
+        self.marker_drag = None;
+        self.close_auto_editor();
         self.rack_sel = None;
         self.rack_drag = None;
         self.mark();
+    }
+
+    /// Closes the automation curve editor. Called wherever automation clips may be removed or
+    /// reordered (undo/redo, another project, removing a channel), since the editor holds a clip index
+    /// that could otherwise point at a different clip.
+    pub fn close_auto_editor(&mut self) {
+        self.auto_edit = None;
+        self.auto_point_drag = None;
     }
 
     /// Export (⌘R, or FILE, Export song to WAV): the export window's choices, written to the
@@ -886,6 +1000,122 @@ impl App {
         }
     }
 
+    /// FILE, Export MIDI: the song or the current pattern as a Standard MIDI File in the projects
+    /// folder. Returns false, with the reason in the hint, when nothing was written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_midi(&mut self) -> bool {
+        let pattern = self.midi.pattern_only.then_some(self.current_pattern);
+        let bytes = match crate::midi::export_bytes(&self.project, pattern) {
+            Ok(b) => b,
+            Err(e) => {
+                self.hint = format!("MIDI export failed: {e}");
+                return false;
+            }
+        };
+        let dir = store::projects_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let suffix = pattern.and_then(|i| self.project.patterns.get(i)).map(|pt| format!("-{}", sanitize(&pt.name))).unwrap_or_default();
+        let file = dir.join(format!("{}{}.mid", sanitize(&self.project.name), suffix));
+        match std::fs::write(&file, &bytes) {
+            Ok(()) => {
+                self.hint = format!("Exported MIDI to {}", file.display());
+                true
+            }
+            Err(e) => {
+                self.hint = format!("MIDI export failed: {e}");
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn midi_export_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.midi.show_export;
+        let mut go = false;
+        let pattern_name = self.project.patterns.get(self.current_pattern).map(|p| p.name.clone()).unwrap_or_default();
+        egui::Window::new("Export MIDI").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("What to write");
+            ui.radio_value(&mut self.midi.pattern_only, false, "Whole song (the playlist)");
+            ui.radio_value(&mut self.midi.pattern_only, true, format!("Current pattern ({pattern_name})"));
+            ui.label(RichText::new("One track per channel at 96 PPQ, with the tempo.").small().color(col::DIM));
+            ui.separator();
+            go = ui.button("Export").clicked();
+        });
+        self.midi.show_export = open;
+        if go && self.export_midi() {
+            self.midi.show_export = false;
+        }
+    }
+
+    /// FILE, Import MIDI: reads the file into a new pattern with new channels. The change is one
+    /// undo step, like any other edit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn import_midi(&mut self) -> bool {
+        let path = std::path::PathBuf::from(self.midi.import_path.trim());
+        let read = std::fs::metadata(&path).map_err(|e| e.to_string()).and_then(|m| {
+            if m.len() > crate::midi::MAX_FILE_BYTES as u64 {
+                Err("the file is too large".to_string())
+            } else {
+                std::fs::read(&path).map_err(|e| e.to_string())
+            }
+        });
+        let result = read.and_then(|bytes| crate::midi::import_bytes(&mut self.project, &bytes, self.midi.use_tempo));
+        match result {
+            Ok(r) => {
+                self.current_pattern = r.pattern;
+                self.selected_channel = r.channels.first().copied().unwrap_or(self.selected_channel);
+                self.song_mode = false;
+                self.mark();
+                let tempo = if r.tempo_set { format!(", tempo {:.0} BPM", self.project.tempo) } else { String::new() };
+                self.hint = format!("Imported {} notes on {} channels into {}{}", r.notes, r.channels.len(), self.project.patterns[r.pattern].name, tempo);
+                true
+            }
+            Err(e) => {
+                self.hint = format!("MIDI import failed: {e}");
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn midi_import_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.midi.show_import;
+        let mut go = false;
+        let found: Vec<std::path::PathBuf> = std::fs::read_dir(store::projects_dir())
+            .map(|r| {
+                let mut v: Vec<_> = r
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("mid") || x.eq_ignore_ascii_case("midi")))
+                    .collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
+        egui::Window::new("Import MIDI").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("MIDI file (type 0 or 1)");
+            ui.add(egui::TextEdit::singleline(&mut self.midi.import_path).hint_text("/path/to/song.mid").desired_width(320.0));
+            if !found.is_empty() {
+                ui.label(RichText::new(format!("In {}:", store::projects_dir().display())).small().color(col::DIM));
+                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    for f in &found {
+                        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if ui.selectable_label(self.midi.import_path == f.to_string_lossy(), name).clicked() {
+                            self.midi.import_path = f.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+            }
+            ui.checkbox(&mut self.midi.use_tempo, "Use the file's tempo");
+            ui.label(RichText::new("Notes go into a new pattern, one new channel per track.").small().color(col::DIM));
+            ui.separator();
+            go = ui.add_enabled(!self.midi.import_path.trim().is_empty(), egui::Button::new("Import")).clicked();
+        });
+        self.midi.show_import = open;
+        if go && self.import_midi() {
+            self.midi.show_import = false;
+        }
+    }
+
     fn tap_tempo(&mut self, now: f64) {
         self.tap_times.retain(|t| now - t < 2.5);
         self.tap_times.push(now);
@@ -953,6 +1183,7 @@ impl App {
                         Key::N if !typing && !held => self.request_switch(Switch::New),
                         Key::M if !typing => self.toggle_metronome(),
                         Key::P if !typing => self.toggle_count_in(),
+                        Key::F if modifiers.shift && !typing => self.toggle_follow(),
                         Key::D if !typing && !held => self.edit(EditAction::Duplicate),
                         Key::A if !typing && !held => self.edit(EditAction::SelectAll),
                         _ => {}
@@ -1089,6 +1320,14 @@ impl App {
                             self.show_export = true;
                             ui.close();
                         }
+                        if ui.button("Export MIDI…").clicked() {
+                            self.midi.show_export = true;
+                            ui.close();
+                        }
+                        if ui.button("Import MIDI…").clicked() {
+                            self.midi.show_import = true;
+                            ui.close();
+                        }
                     }
                 });
                 ui.menu_button("EDIT", |ui| {
@@ -1125,7 +1364,7 @@ impl App {
                     );
                 });
                 ui.menu_button("ADD", |ui| {
-                    for k in InstKind::ALL {
+                    for k in InstKind::offered(FILE_ACCESS) {
                         if ui.button(k.label()).clicked() {
                             self.add_channel(k);
                             ui.close();
@@ -1240,6 +1479,14 @@ impl App {
                         }
                     }
                 });
+                let follow_tip = if self.follow_paused && self.follow_playhead {
+                    "Follow playhead (⌘⇧F / Ctrl+Shift+F) · paused by a hand scroll until the next play"
+                } else {
+                    "Follow playhead (⌘⇧F / Ctrl+Shift+F): while playing, the playlist and piano roll turn a page when the playhead reaches the right edge"
+                };
+                if widgets::flat_button(ui, "FOLLOW", self.follow_playhead, 52.0, 34.0, col::ACCENT).on_hover_text(follow_tip).clicked() {
+                    self.toggle_follow();
+                }
                 ui.add_space(6.0);
                 // tempo LCD
                 let tresp = widgets::lcd(ui, &format!("{:7.3}", self.project.tempo), 92.0, 34.0, 18.0).on_hover_text("Tempo (BPM) – drag up/down, scroll, double-click for 140");
@@ -1262,6 +1509,7 @@ impl App {
                     self.project.tempo = DEFAULT_TEMPO;
                     self.mark();
                 }
+                crate::playlist::automation_menu(&tresp, AutomationTarget::Tempo, &mut self.auto_create);
                 if widgets::flat_button(ui, "TAP", false, 34.0, 34.0, col::ACCENT).on_hover_text("Tap tempo").clicked() {
                     let now = ui.input(|i| i.time);
                     self.tap_tempo(now);
@@ -1344,11 +1592,15 @@ impl App {
                             1 => &mut self.project.master_pitch,
                             _ => &mut self.project.swing,
                         };
-                        if widgets::knob(ui, val, min, max, def, 26.0, c, label) {
+                        let (changed, kresp) = widgets::knob_r(ui, val, min, max, def, 26.0, c, label);
+                        if changed {
                             if v == 2 {
                                 *val = snap_swing(*val);
                             }
                             self.dirty = true;
+                        }
+                        if v == 0 {
+                            crate::playlist::automation_menu(&kresp, AutomationTarget::MasterVolume, &mut self.auto_create);
                         }
                         ui.label(RichText::new(label).size(9.0).color(col::DIM));
                     });
@@ -1444,7 +1696,7 @@ impl App {
                     });
                 });
                 egui::CollapsingHeader::new(RichText::new("Instruments").color(col::TEXT).strong()).default_open(true).show(ui, |ui| {
-                    for k in InstKind::ALL {
+                    for k in InstKind::offered(FILE_ACCESS) {
                         let sym = if k.is_drum() { "•" } else { "♫" };
                         let r = ui.selectable_label(false, RichText::new(format!("{sym} {}", k.label())).color(col::TEXT));
                         if r.on_hover_text("Click to add to the channel rack").clicked() {
@@ -1548,6 +1800,7 @@ impl App {
                 ("L", "Switch pattern / song mode"),
                 ("⌘M / Ctrl+M", "Toggle metronome"),
                 ("⌘P / Ctrl+P", "Toggle count-in (1, 2 or 4 bars of clicks before playback; right-click CNT to pick)"),
+                ("⌘⇧F / Ctrl+Shift+F", "Follow playhead in the playlist and piano roll (a hand scroll pauses it until the next play)"),
                 ("F5 / F6 / F7 / F8 / F9", "Playlist / channel rack / piano roll / browser / mixer"),
                 ("Z S X D C … / Q 2 W 3 E …", "Play (or live-record when ● is armed) the selected channel"),
                 ("- / =", "Keyboard octave down / up"),
@@ -1563,7 +1816,10 @@ impl App {
                 ("⌘A · Esc · Del", "Select all · select none · delete the selection"),
                 ("← → / ↑ ↓", "Move the selection on the grid / transpose notes or move clips a track (⇧ = octave)"),
                 ("Alt (hold)", "Bypass snap grid while placing, moving, resizing or slicing"),
-                ("Channel rack", "Drag steps to paint · Shift+drag selects steps · right-drag clears · right-click LED to solo · Graph for velocity"),
+                (
+                    "Channel rack",
+                    "Drag steps to paint · Shift+drag selects steps · right-drag clears · right-click LED to solo · drag a name to reorder · Graph for per-step velocity, pitch, pan and shift",
+                ),
                 ("Piano roll", "Draw / Paint / Slice / Mute / Select · chord stamp · scale highlight & lock · right-drag velocity ramp"),
                 ("Playlist", "Draw / Slice / Mute / Select · right-drag ruler for loop region · double-click track to rename · ▾ make unique"),
                 ("Mixer", "10 slot-ordered FX slots with per-slot bypass LED & mix knob · 3-band EQ, clipper, chorus, comp, stereo sep"),
@@ -1612,6 +1868,7 @@ impl eframe::App for App {
             self.mark();
         }
         self.sync_from_engine();
+        self.auto_create.refresh(&self.project);
         if self.screenshot.is_none() {
             self.keyboard(ctx);
         } else {
@@ -1636,6 +1893,10 @@ impl eframe::App for App {
         if self.show_channel {
             self.channel_settings(ctx);
         }
+        if let Some(target) = self.auto_create.picked.take() {
+            self.create_automation_clip(target);
+        }
+        self.automation_clip_editor(ctx);
         if self.show_help {
             self.help(ctx);
         }
@@ -1644,6 +1905,15 @@ impl eframe::App for App {
         }
         if FILE_ACCESS && self.show_export {
             self.export_window(ctx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.midi.show_export {
+                self.midi_export_window(ctx);
+            }
+            if self.midi.show_import {
+                self.midi_import_window(ctx);
+            }
         }
         if self.pending_recovery.is_some() && !self.recovery_hidden {
             self.recovery_window(ctx);
@@ -1654,7 +1924,7 @@ impl eframe::App for App {
         // keep pattern data sized to channels
         let n = self.project.channels.len();
         for p in &mut self.project.patterns {
-            if p.data.len() != n || p.data.iter().any(|d| d.steps.len() != p.steps) {
+            if p.data.len() != n || p.data.iter().any(|d| !d.is_sized(p.steps)) {
                 p.ensure_channels(n);
                 p.data.truncate(n);
                 self.dirty = true;
@@ -1739,7 +2009,7 @@ fn transport_icon(ui: &mut egui::Ui, icon: TransportIcon, active: bool, c: Color
 
 /// Saving, opening and exporting use the file system, which only the desktop app has. The browser
 /// build hides those actions and their shortcuts.
-const FILE_ACCESS: bool = cfg!(not(target_arch = "wasm32"));
+pub(crate) const FILE_ACCESS: bool = cfg!(not(target_arch = "wasm32"));
 
 /// Whether a key press may start a note: no Alt, Ctrl or ⌘ (those keys are shortcuts).
 fn plays_note(m: egui::Modifiers) -> bool {

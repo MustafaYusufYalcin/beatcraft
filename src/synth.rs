@@ -1,6 +1,7 @@
 //! Built-in instruments and insert effects (our own simple designs).
 
-use crate::model::{Compressor, FilterMode, FxKind, Insert, InstKind, SynthParams, FX_SLOTS};
+use crate::model::{Compressor, FilterMode, FxKind, Insert, InstKind, LfoTarget, SynthParams, FX_SLOTS, LFO_CUTOFF_OCTAVES, LFO_PITCH_SEMIS, ROOT_KEY};
+use crate::sample::SampleAudio;
 use std::f32::consts::TAU;
 
 pub struct Rng(u32);
@@ -210,10 +211,18 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
     }
 }
 
+/// How fast a sampler voice's filter mix and cutoff follow a change, in seconds (a one-pole time constant).
+const SAMPLER_GLIDE_SEC: f32 = 0.005;
+
 pub struct Voice {
     pub channel: usize,
     pub key: u8,
     pub live: bool,
+    /// Added to the channel's pan when the voice is mixed (a step's own pan; 0 otherwise).
+    pub pan: f32,
+    /// Frequency factor for the drums that don't follow the key (kick, snare, clap, hats): a
+    /// step's own pitch. 1 otherwise.
+    drum_rate: f32,
     kind: InstKind,
     params: SynthParams,
     vel: f32,
@@ -226,6 +235,17 @@ pub struct Voice {
     filt: Svf,
     filt2: Svf,
     rng: Rng,
+    /// LFO phase in cycles (0..1); every note starts the LFO from zero.
+    lfo_phase: f32,
+    /// Sampler: the read position in the file, in frames, and the frequency of the root key.
+    pos: f64,
+    root_hz: f32,
+    /// Sampler: the share of the filtered signal (0 = the file untouched, 1 = filtered) and the cutoff
+    /// (0..1) as the filter hears it. Both glide toward their targets sample by sample, so opening the
+    /// filter fully or automating the cutoff while a note sounds doesn't click. Negative until the
+    /// first sample, which starts them at their targets.
+    samp_wet: f32,
+    samp_cut: f32,
     pub done: bool,
 }
 
@@ -236,6 +256,8 @@ impl Voice {
             channel,
             key,
             live,
+            pan: 0.0,
+            drum_rate: 1.0,
             kind,
             params,
             vel,
@@ -248,8 +270,46 @@ impl Voice {
             filt: Svf::default(),
             filt2: Svf::default(),
             rng: Rng::new(seed),
+            lfo_phase: 0.0,
+            pos: 0.0,
+            root_hz: midi_hz(ROOT_KEY as f32),
+            samp_wet: -1.0,
+            samp_cut: -1.0,
             done: false,
         }
+    }
+
+    /// Sets the key at which a sampler plays its file at the original pitch.
+    pub fn with_root_key(mut self, root_key: u8) -> Self {
+        self.root_hz = midi_hz(root_key.min(127) as f32);
+        self
+    }
+
+    /// Advances the LFO by one sample. Returns the pitch factor and the cutoff offset in octaves;
+    /// with the amount at 0 they are exactly 1 and 0, so the sound is unchanged.
+    #[inline]
+    fn lfo(&mut self, dt: f32) -> (f32, f32) {
+        let p = &self.params;
+        if p.lfo_amount <= 0.0 {
+            return (1.0, 0.0);
+        }
+        let s = (self.lfo_phase * TAU).sin() * p.lfo_amount;
+        self.lfo_phase = (self.lfo_phase + p.lfo_rate * dt) % 1.0;
+        match p.lfo_target {
+            LfoTarget::Pitch => ((s * LFO_PITCH_SEMIS / 12.0).exp2(), 0.0),
+            LfoTarget::Cutoff => (1.0, s * LFO_CUTOFF_OCTAVES),
+        }
+    }
+
+    /// Tunes the drums that ignore the key by `semitones` (a step's own pitch). The voices that
+    /// follow the key get the same offset through `Voice::new`'s pitch instead.
+    pub fn set_drum_pitch(&mut self, semitones: f32) {
+        self.drum_rate = 2f32.powf(semitones / 12.0);
+    }
+
+    /// Moves the instrument's filter cutoff (0..1) while the voice sounds (automation).
+    pub fn set_cutoff(&mut self, cutoff: f32) {
+        self.params.cutoff = cutoff.clamp(0.0, 1.0);
     }
 
     pub fn release(&mut self) {
@@ -284,15 +344,64 @@ impl Voice {
         }
     }
 
-    /// Render one mono sample.
+    /// Render one stereo sample. `audio` is the channel's sample file, read in place by samplers;
+    /// the other instruments give the same value on both sides.
     #[inline]
-    pub fn sample(&mut self, sr: f32) -> f32 {
+    pub fn sample_lr(&mut self, sr: f32, audio: Option<&SampleAudio>) -> (f32, f32) {
+        if self.kind == InstKind::Sampler {
+            return self.sampler(sr, audio);
+        }
+        let x = self.synth(sr);
+        (x, x)
+    }
+
+    fn sampler(&mut self, sr: f32, audio: Option<&SampleAudio>) -> (f32, f32) {
+        let dt = 1.0 / sr;
+        let (pm, cm) = self.lfo(dt);
+        let Some(a) = audio else {
+            self.done = true;
+            return (0.0, 0.0);
+        };
+        // the file's own rate to ours, times the interval from the root key
+        let step = f64::from(a.rate) / f64::from(sr) * f64::from(self.hz / self.root_hz * pm);
+        let Some((l, r)) = a.frame_at_step(self.pos, step) else {
+            self.done = true;
+            return (0.0, 0.0);
+        };
+        self.pos += step;
+        let env = self.adsr();
+        let p = self.params;
+        // A fully open filter with no cutoff LFO leaves the file untouched. The filter runs all the
+        // time so its state is warm, and the output crossfades between the file and the filter.
+        let wet_target = if p.cutoff >= 0.999 && !(p.lfo_amount > 0.0 && p.lfo_target == LfoTarget::Cutoff) { 0.0 } else { 1.0 };
+        if self.samp_wet < 0.0 {
+            self.samp_wet = wet_target;
+            self.samp_cut = p.cutoff;
+        }
+        // about 5 ms to glide
+        let glide = 1.0 - (-dt / SAMPLER_GLIDE_SEC).exp();
+        self.samp_wet += (wet_target - self.samp_wet) * glide;
+        if (self.samp_wet - wet_target).abs() < 1e-4 {
+            self.samp_wet = wet_target;
+        }
+        self.samp_cut += (p.cutoff - self.samp_cut) * glide;
+        let cut = 60.0 * 2f32.powf(self.samp_cut * 8.5 + cm);
+        let (fl, fr) = (self.filt.lp(l, cut, p.reso, sr), self.filt2.lp(r, cut, p.reso, sr));
+        let w = self.samp_wet;
+        let (l, r) = if w <= 0.0 { (l, r) } else { (l + (fl - l) * w, r + (fr - r) * w) };
+        self.t += dt;
+        let g = env * self.vel;
+        (l * g, r * g)
+    }
+
+    fn synth(&mut self, sr: f32) -> f32 {
         let dt = 1.0 / sr;
         let t = self.t;
         let tone = self.params.tone;
+        let (pm, cm) = self.lfo(dt);
         let out = match self.kind {
             InstKind::Kick => {
-                let f = 45.0 + (120.0 + 160.0 * tone) * (-t * 28.0).exp();
+                let f = (45.0 + (120.0 + 160.0 * tone) * (-t * 28.0).exp()) * pm * self.drum_rate;
                 self.phases[0] = (self.phases[0] + f * dt) % 1.0;
                 let body = (self.phases[0] * TAU).sin() * (-t * 6.5).exp();
                 let click = self.rng.next() * (-t * 300.0).exp() * 0.25;
@@ -302,10 +411,10 @@ impl Voice {
                 (body * 1.3 + click).tanh()
             }
             InstKind::Snare => {
-                let f = 180.0 + 60.0 * tone;
+                let f = (180.0 + 60.0 * tone) * pm * self.drum_rate;
                 self.phases[0] = (self.phases[0] + f * dt) % 1.0;
                 let body = (self.phases[0] * TAU).sin() * (-t * 22.0).exp() * 0.6;
-                let n = self.filt.hp(self.rng.next(), 1500.0, sr) * (-t * 14.0).exp();
+                let n = self.filt.hp(self.rng.next(), 1500.0 * self.drum_rate, sr) * (-t * 14.0).exp();
                 if t > 0.6 {
                     self.done = true;
                 }
@@ -318,8 +427,8 @@ impl Voice {
                 } else {
                     (-(t - 0.03) * 18.0).exp()
                 };
-                let n = self.filt.hp(self.rng.next(), 900.0 + 800.0 * tone, sr);
-                let n = self.filt2.lp(n, 5000.0, 0.3, sr);
+                let n = self.filt.hp(self.rng.next(), (900.0 + 800.0 * tone) * self.drum_rate, sr);
+                let n = self.filt2.lp(n, 5000.0 * self.drum_rate, 0.3, sr);
                 if t > 0.6 {
                     self.done = true;
                 }
@@ -327,14 +436,14 @@ impl Voice {
             }
             InstKind::HiHat | InstKind::OpenHat => {
                 let decay = if self.kind == InstKind::HiHat { 45.0 } else { 7.0 };
-                let n = self.filt.hp(self.rng.next(), 6500.0 + 2500.0 * tone, sr);
+                let n = self.filt.hp(self.rng.next(), (6500.0 + 2500.0 * tone) * self.drum_rate, sr);
                 if t > 1.2 {
                     self.done = true;
                 }
                 n * (-t * decay).exp() * 0.8
             }
             InstKind::Tom => {
-                let f = self.hz * 0.5 * (1.0 + 0.6 * (-t * 20.0).exp());
+                let f = self.hz * pm * 0.5 * (1.0 + 0.6 * (-t * 20.0).exp());
                 self.phases[0] = (self.phases[0] + f * dt) % 1.0;
                 if t > 1.0 {
                     self.done = true;
@@ -344,7 +453,7 @@ impl Voice {
             _ => {
                 let env = self.adsr();
                 let p = self.params;
-                let hz = self.hz;
+                let hz = self.hz * pm;
                 let raw = match self.kind {
                     InstKind::Bass => {
                         self.phases[0] = (self.phases[0] + hz * dt) % 1.0;
@@ -400,7 +509,7 @@ impl Voice {
                     InstKind::Bass => 1.0 + 3.0 * (-t * 10.0).exp(),
                     _ => 1.0,
                 };
-                let cut = (60.0 * 2f32.powf(p.cutoff * 8.5)) * sweep;
+                let cut = (60.0 * 2f32.powf(p.cutoff * 8.5 + cm)) * sweep;
                 let ramp = (t / 0.0015).min(1.0);
                 self.filt.lp(raw, cut, p.reso, sr) * env * ramp
             }
@@ -480,8 +589,10 @@ impl InsertFx {
     }
 
     /// Process all enabled effect slots on `ins` in slot order (0..FX_SLOTS).
-    /// `beat_samples` is the length of one quarter note in samples.
-    pub fn process_insert(&mut self, l: &mut [f32], r: &mut [f32], ins: &Insert, live: LiveKnobs, beat_samples: f32, sr: f32) {
+    /// `beat_samples` is the length of one quarter note in samples. `key`, when given, is the sidechain:
+    /// the per-sample stereo peak of another insert, which the compressor follows instead of its own input.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_insert(&mut self, l: &mut [f32], r: &mut [f32], ins: &Insert, live: LiveKnobs, key: Option<&[f32]>, beat_samples: f32, sr: f32) {
         let mut seen = [false; 8];
         for s in 0..FX_SLOTS.min(ins.slots.len()) {
             let Some(kind) = ins.slots[s] else { continue };
@@ -517,7 +628,7 @@ impl InsertFx {
                     self.apply_delay(l, r, live.delay * mix, ds, ins.delay_feedback);
                 }
                 FxKind::Reverb => self.apply_reverb(l, r, live.reverb * mix),
-                FxKind::Compressor => self.apply_compressor(l, r, ins.compressor.unwrap_or_default(), mix, sr),
+                FxKind::Compressor => self.apply_compressor(l, r, key, ins.compressor.unwrap_or_default(), mix, sr),
                 FxKind::Limiter => {
                     for i in 0..l.len() {
                         l[i] = l[i] * (1.0 - mix) + l[i].tanh() * mix;
@@ -673,17 +784,26 @@ impl InsertFx {
 
     /// Feed-forward compressor: a stereo-linked peak detector, an attack/release envelope follower on
     /// that peak, and a hard-knee gain computer in dB on the envelope. `mix` blends the compressed signal
-    /// with the dry one.
-    fn apply_compressor(&mut self, l: &mut [f32], r: &mut [f32], c: Compressor, mix: f32, sr: f32) {
+    /// with the dry one. With a sidechain `key` (one peak per sample, as long as `l`), the detector follows
+    /// the key instead of the input, so another track's level sets this track's gain reduction.
+    fn apply_compressor(&mut self, l: &mut [f32], r: &mut [f32], key: Option<&[f32]>, c: Compressor, mix: f32, sr: f32) {
         let att = 1.0 - (-1.0 / (c.attack_ms.max(0.01) * 0.001 * sr)).exp();
         let rel = 1.0 - (-1.0 / (c.release_ms.max(0.01) * 0.001 * sr)).exp();
         // Above the threshold, each dB of overshoot leaves 1/ratio dB at the output.
         let reduce_share = 1.0 - 1.0 / c.ratio.max(1.0);
         for i in 0..l.len() {
-            let peak = l[i].abs().max(r[i].abs());
+            let peak = match key {
+                Some(k) => k.get(i).copied().unwrap_or(0.0),
+                None => l[i].abs().max(r[i].abs()),
+            };
             // the envelope follows a rising peak at the attack rate and a falling one at the release rate
             let coeff = if peak > self.comp_env { att } else { rel };
             self.comp_env += coeff * (peak - self.comp_env);
+            // Flush a decayed envelope to zero: otherwise it settles at a subnormal value on silence,
+            // which is slow to compute on CPUs that don't flush subnormals themselves.
+            if self.comp_env < 1e-9 {
+                self.comp_env = 0.0;
+            }
             let over_db = (20.0 * self.comp_env.max(1e-6).log10() - c.threshold_db).max(0.0);
             let reduction_db = over_db * reduce_share;
             let gain = 10f32.powf((c.makeup_db - reduction_db) / 20.0);
@@ -714,12 +834,13 @@ mod tests {
 
     #[test]
     fn every_instrument_sounds_and_finishes() {
+        let audio = sine_audio(220.0, 1.0);
         for kind in InstKind::ALL {
             let mut v = Voice::new(0, kind, kind.default_params(), 60, 0.0, 0.8, 0.2, false, 7);
             let mut peak = 0.0f32;
             let mut frames = 0;
             while frames < SR as usize * 10 && !v.done {
-                let x = v.sample(SR);
+                let x = v.sample_lr(SR, Some(&audio)).0;
                 assert!(x.is_finite(), "{kind:?} produced a non-finite sample");
                 peak = peak.max(x.abs());
                 frames += 1;
@@ -727,6 +848,134 @@ mod tests {
             assert!(peak > 0.01, "{kind:?} peak {peak}");
             assert!(v.done, "{kind:?} never finished");
         }
+    }
+
+    fn sine_audio(hz: f32, secs: f32) -> SampleAudio {
+        let n = (SR * secs) as usize;
+        SampleAudio::new(SR as u32, (0..n).map(|i| (TAU * hz * i as f32 / SR).sin() * 0.5).collect(), None)
+    }
+
+    /// Upward zero crossings of the left side over `frames` samples of a held note.
+    fn crossings(v: &mut Voice, audio: Option<&SampleAudio>, frames: usize) -> usize {
+        let mut prev = 0.0f32;
+        let mut count = 0;
+        for _ in 0..frames {
+            let x = v.sample_lr(SR, audio).0;
+            if prev < 0.0 && x >= 0.0 {
+                count += 1;
+            }
+            prev = x;
+        }
+        count
+    }
+
+    #[test]
+    fn sampler_plays_at_root_and_resamples_other_keys() {
+        let audio = sine_audio(441.0, 1.0);
+        let p = InstKind::Sampler.default_params();
+        let mut root = Voice::new(0, InstKind::Sampler, p, 60, 0.0, 1.0, 10.0, false, 1);
+        let mut up = Voice::new(0, InstKind::Sampler, p, 72, 0.0, 1.0, 10.0, false, 1);
+        let mut moved_root = Voice::new(0, InstKind::Sampler, p, 72, 0.0, 1.0, 10.0, false, 1).with_root_key(72);
+        let frames = SR as usize / 4;
+        let (a, b, c) = (crossings(&mut root, Some(&audio), frames), crossings(&mut up, Some(&audio), frames), crossings(&mut moved_root, Some(&audio), frames));
+        assert!((a as i32 - 110).abs() <= 1, "root key plays the file's own pitch: {a}");
+        assert!((b as i32 - 2 * a as i32).abs() <= 2, "an octave up doubles the pitch: {a} -> {b}");
+        assert!((c as i32 - a as i32).abs() <= 1, "the root key plays the original pitch: {c}");
+        // an octave up reads the file twice as fast, so it ends in half the time
+        let mut v = Voice::new(0, InstKind::Sampler, p, 72, 0.0, 1.0, 10.0, false, 1);
+        let mut n = 0;
+        while !v.done && n < SR as usize * 2 {
+            v.sample_lr(SR, Some(&audio));
+            n += 1;
+        }
+        assert!((n as i32 - SR as i32 / 2).abs() < 10, "{n}");
+    }
+
+    #[test]
+    fn sampler_without_audio_is_silent_and_finishes() {
+        let mut v = Voice::new(0, InstKind::Sampler, InstKind::Sampler.default_params(), 60, 0.0, 1.0, 1.0, false, 1);
+        assert_eq!(v.sample_lr(SR, None), (0.0, 0.0));
+        assert!(v.done);
+    }
+
+    #[test]
+    fn sampler_keeps_stereo_sides_apart() {
+        let audio = SampleAudio::new(SR as u32, vec![0.5; 1000], Some(vec![-0.25; 1000]));
+        let mut v = Voice::new(0, InstKind::Sampler, InstKind::Sampler.default_params(), 60, 0.0, 1.0, 10.0, false, 1);
+        for _ in 0..200 {
+            v.sample_lr(SR, Some(&audio));
+        }
+        let (l, r) = v.sample_lr(SR, Some(&audio));
+        assert!(l > 0.4 && r < -0.2, "{l} {r}");
+    }
+
+    #[test]
+    fn sampler_cutoff_moving_through_fully_open_does_not_click() {
+        // a steady file: anything but a smooth output is the filter switching in or out
+        let audio = SampleAudio::new(SR as u32, vec![0.8; SR as usize], None);
+        let mut p = InstKind::Sampler.default_params();
+        p.cutoff = 1.0;
+        p.sustain = 1.0;
+        let mut v = Voice::new(0, InstKind::Sampler, p, 60, 0.0, 1.0, 10.0, false, 1);
+        let mut prev = 0.0;
+        for _ in 0..4000 {
+            prev = v.sample_lr(SR, Some(&audio)).0;
+        }
+        let mut biggest = 0.0f32;
+        for (at, cutoff) in [(0, 0.5), (3000, 1.0), (6000, 0.998), (9000, 1.0)] {
+            v.set_cutoff(cutoff);
+            for _ in at..at + 3000 {
+                let x = v.sample_lr(SR, Some(&audio)).0;
+                biggest = biggest.max((x - prev).abs());
+                prev = x;
+            }
+        }
+        assert!(biggest < 0.02, "largest jump between samples {biggest}");
+        // once back fully open and settled, the file plays untouched
+        assert!((prev - 0.8).abs() < 1e-3, "{prev}");
+    }
+
+    #[test]
+    fn lfo_off_leaves_every_instrument_unchanged() {
+        let audio = sine_audio(220.0, 0.5);
+        for kind in InstKind::ALL {
+            let base = kind.default_params();
+            let mut other = base;
+            other.lfo_rate = 13.0;
+            other.lfo_target = LfoTarget::Cutoff;
+            let mut a = Voice::new(0, kind, base, 60, 0.0, 0.8, 0.2, false, 7);
+            let mut b = Voice::new(0, kind, other, 60, 0.0, 0.8, 0.2, false, 7);
+            for _ in 0..4000 {
+                assert_eq!(a.sample_lr(SR, Some(&audio)), b.sample_lr(SR, Some(&audio)), "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lfo_moves_pitch_and_cutoff() {
+        // pitch: a slow, deep LFO starting upward raises the pitch over its first quarter cycle
+        let mut p = InstKind::Lead.default_params();
+        p.sustain = 1.0;
+        p.lfo_rate = 1.0;
+        p.lfo_amount = 1.0;
+        let plain = InstKind::Lead.default_params();
+        let frames = SR as usize / 4;
+        let mut still = Voice::new(0, InstKind::Lead, plain, 57, 0.0, 1.0, 10.0, false, 3);
+        let mut wobble = Voice::new(0, InstKind::Lead, p, 57, 0.0, 1.0, 10.0, false, 3);
+        let (a, b) = (crossings(&mut still, None, frames), crossings(&mut wobble, None, frames));
+        assert!(b > a + 2, "pitch LFO raises the pitch: {a} -> {b}");
+        // cutoff: on a sampler the LFO brings in the filter, so the output differs from the dry file
+        let audio = sine_audio(3000.0, 0.5);
+        let mut q = InstKind::Sampler.default_params();
+        q.cutoff = 0.7;
+        let mut dry = Voice::new(0, InstKind::Sampler, q, 60, 0.0, 1.0, 10.0, false, 1);
+        q.lfo_target = LfoTarget::Cutoff;
+        q.lfo_amount = 1.0;
+        q.lfo_rate = 4.0;
+        let mut swept = Voice::new(0, InstKind::Sampler, q, 60, 0.0, 1.0, 10.0, false, 1);
+        let x: Vec<f32> = (0..8000).map(|_| dry.sample_lr(SR, Some(&audio)).0).collect();
+        let y: Vec<f32> = (0..8000).map(|_| swept.sample_lr(SR, Some(&audio)).0).collect();
+        assert!((rms(&x) - rms(&y)).abs() > 0.01, "{} vs {}", rms(&x), rms(&y));
     }
 
     #[test]
@@ -796,7 +1045,7 @@ mod tests {
         let mut l: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.08).sin() * 0.9).collect();
         let mut r = l.clone();
         let dry = l.clone();
-        InsertFx::new(SR).process_insert(&mut l, &mut r, &ins, LiveKnobs::of(&ins), 1333.33, SR);
+        InsertFx::new(SR).process_insert(&mut l, &mut r, &ins, LiveKnobs::of(&ins), None, 1333.33, SR);
         assert!(l.iter().all(|v| v.is_finite()) && r.iter().all(|v| v.is_finite()));
         assert!(l != dry, "active slots should process signal");
         assert!(l != r, "stereo chorus should widen L/R");
@@ -805,7 +1054,7 @@ mod tests {
         ins.slot_enabled.fill(false);
         let mut l2 = dry.clone();
         let mut r2 = dry.clone();
-        InsertFx::new(SR).process_insert(&mut l2, &mut r2, &ins, LiveKnobs::of(&ins), 1333.33, SR);
+        InsertFx::new(SR).process_insert(&mut l2, &mut r2, &ins, LiveKnobs::of(&ins), None, 1333.33, SR);
         assert_eq!(l2, dry);
         assert_eq!(r2, dry);
     }
@@ -830,8 +1079,36 @@ mod tests {
         let mut fx = InsertFx::new(SR);
         let mut l = vec![level; n];
         let mut r = vec![level; n];
-        fx.apply_compressor(&mut l, &mut r, c, 1.0, SR);
+        fx.apply_compressor(&mut l, &mut r, None, c, 1.0, SR);
         *l.last().unwrap()
+    }
+
+    #[test]
+    fn compressor_sidechain_key_drives_the_gain_instead_of_the_input() {
+        let c = Compressor { threshold_db: -30.0, ratio: 10.0, attack_ms: 0.5, release_ms: 50.0, makeup_db: 0.0 };
+        // A quiet input under the threshold, keyed by a loud signal: reduced.
+        let mut fx = InsertFx::new(SR);
+        let (mut l, mut r) = (vec![0.01f32; 2048], vec![0.01f32; 2048]);
+        fx.apply_compressor(&mut l, &mut r, Some(&[0.9f32; 2048]), c, 1.0, SR);
+        assert!(l[2047] < 0.01 * 0.1, "a loud key ducks a quiet input: {}", l[2047]);
+        // A loud input keyed by silence: untouched.
+        let mut fx = InsertFx::new(SR);
+        let (mut l, mut r) = (vec![0.9f32; 2048], vec![0.9f32; 2048]);
+        fx.apply_compressor(&mut l, &mut r, Some(&[0.0f32; 2048]), c, 1.0, SR);
+        assert_eq!(l[2047], 0.9, "a silent key leaves a loud input alone");
+    }
+
+    #[test]
+    fn compressor_envelope_decays_to_zero_not_to_a_subnormal() {
+        let c = Compressor { threshold_db: -30.0, ratio: 10.0, attack_ms: 0.5, release_ms: 50.0, makeup_db: 0.0 };
+        let mut fx = InsertFx::new(SR);
+        let (mut l, mut r) = (vec![0.0f32; 4096], vec![0.0f32; 4096]);
+        fx.apply_compressor(&mut l, &mut r, Some(&[1.0f32; 4096]), c, 1.0, SR);
+        // ten seconds of a silent key: the envelope must end at exactly zero
+        for _ in 0..(10.0 * SR) as usize / 4096 {
+            fx.apply_compressor(&mut l, &mut r, Some(&[0.0f32; 4096]), c, 1.0, SR);
+        }
+        assert_eq!(fx.comp_env, 0.0, "envelope {:e} is subnormal: {}", fx.comp_env, fx.comp_env.is_subnormal());
     }
 
     #[test]
@@ -852,7 +1129,7 @@ mod tests {
         let mut fx = InsertFx::new(SR);
         let mut l = vec![level; 4096];
         let mut r = l.clone();
-        fx.apply_compressor(&mut l, &mut r, Compressor::default(), 1.0, SR);
+        fx.apply_compressor(&mut l, &mut r, None, Compressor::default(), 1.0, SR);
         assert!(l.iter().chain(r.iter()).all(|v| (v - level).abs() < 1e-6), "no gain change below the threshold");
     }
 
@@ -870,7 +1147,7 @@ mod tests {
         let mut fx = InsertFx::new(SR);
         let mut l = vec![0.5f32; 4096];
         let mut r = l.clone();
-        fx.apply_compressor(&mut l, &mut r, Compressor::default(), 0.0, SR);
+        fx.apply_compressor(&mut l, &mut r, None, Compressor::default(), 0.0, SR);
         assert!(l.iter().all(|v| *v == 0.5), "mix 0 keeps the dry signal");
     }
 
@@ -885,7 +1162,7 @@ mod tests {
         let mut fx = InsertFx::new(SR);
         let mut l = input.clone();
         let mut r = input.clone();
-        fx.apply_compressor(&mut l, &mut r, c, 1.0, SR);
+        fx.apply_compressor(&mut l, &mut r, None, c, 1.0, SR);
         let reductions: Vec<f32> = (n - 4410..n).filter(|&i| input[i].abs() > 0.01).map(|i| -20.0 * (l[i] / input[i]).log10()).collect();
         let lo = reductions.iter().cloned().fold(f32::MAX, f32::min);
         let hi = reductions.iter().cloned().fold(f32::MIN, f32::max);

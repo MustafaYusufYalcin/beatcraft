@@ -8,9 +8,14 @@ mod edit;
 #[allow(dead_code)]
 #[path = "../engine.rs"]
 mod engine;
+#[path = "../midi.rs"]
+mod midi;
 #[allow(dead_code)]
 #[path = "../model.rs"]
 mod model;
+#[allow(dead_code)]
+#[path = "../sample.rs"]
+mod sample;
 #[allow(dead_code)]
 #[path = "../synth.rs"]
 mod synth;
@@ -201,9 +206,9 @@ impl Session {
         }
     }
     fn guard(&self, id: &str, params: &Value) -> Result<(), String> {
-        if id == "song.export_wav" {
+        if let Some(&(_, write)) = commands::PATH_COMMANDS.iter().find(|(c, _)| *c == id) {
             if let Some(p) = params.get("path").and_then(Value::as_str) {
-                self.check(Path::new(p), true)?;
+                self.check(Path::new(p), write)?;
             }
         }
         Ok(())
@@ -246,7 +251,17 @@ impl Session {
                 }
                 if p.exists() {
                     let readable = self.check(&p, false)?;
-                    let project = load(&readable, false)?;
+                    let text = std::fs::read_to_string(&readable).map_err(|e| e.to_string())?;
+                    let mut project = model::Project::from_json_without_samples(&text)?;
+                    // sample files are read only from inside the read roots
+                    for c in &mut project.channels {
+                        if let Some(slot) = &mut c.sample {
+                            match self.check(Path::new(&slot.path), false) {
+                                Ok(_) => slot.reload(),
+                                Err(e) => slot.error = Some(e),
+                            }
+                        }
+                    }
                     let bound = self.check(&p, true);
                     self.project = project;
                     let mut info = commands::info(&self.project);

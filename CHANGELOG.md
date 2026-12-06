@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Follow playhead: the FOLLOW button (Ctrl/Cmd+Shift+F) pages the playlist and piano roll to keep the playhead in view while playing; a hand scroll pauses it until the next play.
+- Compressor sidechain: an SC picker next to the compressor knobs lets another insert's output drive the
+  compressor (a kick ducking a pad or bass). Sources that would make a routing loop are not offered, and
+  `mixer.set` takes `comp_sidechain` (an insert or `null`) and refuses a looping one. Older projects have none.
+- Time markers on the playlist ruler: right-click the ruler to add one, double-click to rename, drag to move, click to
+  jump there, and right-click a marker to delete it or loop to the next marker. Saved with the project; new commands
+  `marker.add`, `marker.rename`, `marker.move` and `marker.remove`, and `project.info` lists them.
+- MIDI export and import: FILE, Export MIDI… writes the song or the current pattern as a type 1 MIDI file at 96 PPQ
+  (one track per channel, with the tempo); FILE, Import MIDI… reads a type 0 or 1 file into a new pattern with new
+  channels. Commands `song.export_midi` and `song.import_midi`. Desktop only.
+- Sampler channels: `channel.load_sample` (or "Load sample…" in Channel settings, or dropping a WAV on that window)
+  plays a WAV file pitched by key from a root key (default C5), through the channel's envelope, filter, volume and
+  pan. The project saves the path, not the audio; a missing file leaves the channel silent and says why. Every
+  channel also has an LFO (rate, amount, pitch or cutoff), off by default; `channel.set` takes `lfo_rate`,
+  `lfo_amount`, `lfo_target` and `root_key`.
+- Every step in the channel rack has its own pitch (-12 to 12 semitones), pan and shift (a start delay of up to
+  95% of a step). The Graph button opens a graph editor under the rack that draws velocity, pitch, pan or shift as
+  bars; right-click resets a bar. New command `step.set_param`. Older projects open with every step neutral.
+- Automation clips: a curve on a playlist track that moves the master volume, the tempo, a channel's volume, pan or
+  filter cutoff, or a mixer track's volume while the song plays. Make one from a control's right-click menu ("Create
+  automation clip") or the playlist's "+ Auto clip" menu, and edit its points in the curve editor. Commands:
+  `automation.add`, `automation.set_points`, `automation.remove`.
 - The compressor has five settings per mixer track (threshold, ratio, attack, release, makeup gain), shown as small
   knobs under the core effect knobs when it is loaded. Older projects keep their sound: the single CMP amount is
   turned into these settings when the project is opened. `mixer.set` takes `comp_threshold`, `comp_ratio`,
@@ -17,6 +39,9 @@
   switched off and has its own mix. `mixer.set` takes `eq_low`, `eq_mid`, `eq_high`, `drive`, `chorus`,
   `stereo_sep`, `route_to`, `send_to` and `send_amount`.
 - Mute and solo for single notes, clips, channels and playlist tracks.
+- Channel clone (settings and mixer track, no notes) and reorder (drag a name, or Move up/down), keeping steps,
+  notes and automation lanes with their channel. New commands `channel.clone`, `channel.move`, `clip.set {muted}`
+  and `track.set {mute, solo, name}`; `channel.set` takes `solo`, and `project.info` reports solo, muted clips and tracks.
 - The bus OUT and SEND pickers no longer offer a bus that would close a loop back to the track, and
   `mixer.set` refuses such a route with an error. Project files with a loop are repaired on load.
 - The compressor's gain follows an attack/release envelope of the level, so attack and release shape the

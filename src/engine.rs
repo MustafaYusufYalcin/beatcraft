@@ -153,6 +153,9 @@ pub struct Engine {
     voices: Vec<Voice>,
     fx: Vec<Option<InsertFx>>,
     bufs: Vec<[Vec<f32>; 2]>,
+    /// Sidechain keys: for each insert that keys another insert's compressor, the per-sample stereo
+    /// peak of its output in the current chunk. Allocated once, written only for sidechain sources.
+    sc_key: Vec<[f32; CHUNK]>,
     peak_timer: Vec<[u16; 2]>,
     seed: u32,
     metro: Metronome,
@@ -167,6 +170,19 @@ pub struct Engine {
     aud_ch: usize,
     aud_notes: VecDeque<AuditionNote>,
     aud_pos: f64,
+    /// The automation values in force for the current chunk, later entries winning. Its capacity is
+    /// reserved up front and never grown, so the audio thread does not allocate for automation.
+    auto_now: Vec<(AutomationTarget, f32)>,
+    /// The tempo for the current chunk: the project's, or the tempo automation's.
+    tempo_now: f32,
+}
+
+/// How many automation values can be in force at once (lanes and clips together); more are ignored.
+const AUTO_ACTIVE_MAX: usize = 256;
+
+/// The value in force for `target` in a chunk's automation list, the latest entry winning.
+fn auto_lookup(list: &[(AutomationTarget, f32)], target: AutomationTarget) -> Option<f32> {
+    list.iter().rev().find(|(t, _)| *t == target).map(|(_, v)| *v)
 }
 
 struct Trig {
@@ -174,6 +190,8 @@ struct Trig {
     key: u8,
     vel: f32,
     gate_ticks: u32,
+    /// Per-step pitch and pan (neutral for piano-roll notes).
+    step: StepParams,
 }
 
 impl Engine {
@@ -183,6 +201,7 @@ impl Engine {
             voices: Vec::with_capacity(256),
             fx: (0..MIXER_TRACKS).map(|_| None).collect(),
             bufs: (0..MIXER_TRACKS).map(|_| [vec![0.0; CHUNK], vec![0.0; CHUNK]]).collect(),
+            sc_key: vec![[0.0; CHUNK]; MIXER_TRACKS],
             peak_timer: vec![[0; 2]; MIXER_TRACKS],
             seed: 12345,
             metro: Metronome::new(),
@@ -192,7 +211,28 @@ impl Engine {
             aud_ch: 0,
             aud_notes: VecDeque::new(),
             aud_pos: 0.0,
+            auto_now: Vec::with_capacity(AUTO_ACTIVE_MAX),
+            tempo_now: DEFAULT_TEMPO,
         }
+    }
+
+    /// Collects the automation in force at the playhead (song mode only): lanes first, then the
+    /// automation clips that cover it, on tracks that aren't muted, so a clip wins over a lane. The
+    /// same rule as [`Project::auto_value`], without allocating.
+    fn gather_automation(&mut self, s: &Shared) {
+        self.auto_now.clear();
+        if s.song_mode {
+            let p = &s.project;
+            let pos = s.pos_ticks;
+            let lanes = p.automations.iter().filter_map(|l| l.value_at(pos).map(|v| (l.target, v)));
+            let clips = p.auto_clips.iter().filter(|c| !p.track_mutes.get(c.track).copied().unwrap_or(false)).filter_map(|c| c.value_at(pos).map(|v| (c.target, v)));
+            for entry in lanes.chain(clips) {
+                if self.auto_now.len() < AUTO_ACTIVE_MAX {
+                    self.auto_now.push(entry);
+                }
+            }
+        }
+        self.tempo_now = auto_lookup(&self.auto_now, AutomationTarget::Tempo).map_or(s.project.tempo, unit_to_tempo);
     }
 
     /// Starts the notes of the audition that fall inside this chunk of `n` frames. Each note sounds
@@ -210,12 +250,15 @@ impl Engine {
             }
             self.aud_notes.pop_front();
             let gate = note.len as f64 / tps;
-            self.spawn(s, self.aud_ch, note.key, note.vel, gate as f32, false);
+            self.spawn(s, self.aud_ch, note.key, note.vel, gate as f32, false, StepParams::default());
         }
         self.aud_pos = end;
     }
 
-    fn spawn(&mut self, s: &Shared, ch: usize, key: u8, vel: f32, gate_sec: f32, live: bool) {
+    /// Starts a voice. `step` adds a step's own pitch (semitones) and pan; its shift is applied
+    /// earlier, when the step is scheduled.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(&mut self, s: &Shared, ch: usize, key: u8, vel: f32, gate_sec: f32, live: bool, step: StepParams) {
         let Some(c) = s.project.channels.get(ch) else { return };
         if c.kind.is_drum() {
             // one voice per drum channel: choke the previous hit (like a mono sampler)
@@ -235,7 +278,14 @@ impl Engine {
         }
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let key_for = if c.kind.is_drum() { ROOT_KEY } else { key };
-        let v = Voice::new(ch, c.kind, c.params, key_for, c.pitch + s.project.master_pitch, vel, gate_sec, live, self.seed);
+        let mut v = Voice::new(ch, c.kind, c.params, key_for, c.pitch + s.project.master_pitch + step.pitch, vel, gate_sec, live, self.seed);
+        v.pan = step.pan;
+        if step.pitch != 0.0 {
+            v.set_drum_pitch(step.pitch);
+        }
+        if let Some(slot) = &c.sample {
+            v = v.with_root_key(slot.root_key);
+        }
         if self.voices.len() > 160 {
             self.voices.remove(0);
         }
@@ -244,9 +294,9 @@ impl Engine {
 
     /// One chunk of count-in: the clicks of the beats it covers. The playhead does not move, and
     /// the clicks sound even when the metronome is off.
-    fn count_in(&mut self, s: &Shared, n: usize) {
+    fn count_in(&mut self, n: usize) {
         let a = self.pre_roll_elapsed;
-        let b = a + n as f64 / samples_per_tick(self.sr as f64, s.project.tempo);
+        let b = a + n as f64 / samples_per_tick(self.sr as f64, self.tempo_now);
         if let Some(accent) = metronome_beat(a, b) {
             self.metro.trigger(accent);
         }
@@ -258,6 +308,8 @@ impl Engine {
         let swing_ticks = snap_swing(s.project.swing) * SWING_MAX_DELAY * STEP_TICKS as f32;
         let any_ch_solo = p.channels.iter().any(|c| c.solo);
         let pat_events = |pat: &Pattern, lo: f64, hi: f64, limit: f64, out: &mut Vec<Trig>| {
+            // a shifted step still starts inside its pattern
+            let last_tick = (pat.length_ticks().max(1) - 1) as f64;
             for (ci, d) in pat.data.iter().enumerate() {
                 let Some(ch) = p.channels.get(ci) else { continue };
                 if ch.mute || (any_ch_solo && !ch.solo) {
@@ -267,12 +319,16 @@ impl Engine {
                     if *vel <= 0.0 {
                         continue;
                     }
+                    let step = d.params(si);
                     let mut t = (si as u32 * STEP_TICKS) as f64;
                     if si % 2 == 1 {
                         t += swing_ticks as f64;
                     }
+                    if step.shift > 0.0 {
+                        t = (t + f64::from(step.shift) * f64::from(STEP_TICKS)).min(last_tick);
+                    }
                     if t >= lo && t < hi && t < limit {
-                        out.push(Trig { ch: ci, key: ROOT_KEY, vel: *vel, gate_ticks: STEP_TICKS });
+                        out.push(Trig { ch: ci, key: ROOT_KEY, vel: *vel, gate_ticks: STEP_TICKS, step });
                     }
                 }
                 for n in &d.notes {
@@ -284,7 +340,7 @@ impl Engine {
                         t += swing_ticks as f64;
                     }
                     if t >= lo && t < hi && t < limit {
-                        out.push(Trig { ch: ci, key: n.key, vel: n.vel, gate_ticks: n.len });
+                        out.push(Trig { ch: ci, key: n.key, vel: n.vel, gate_ticks: n.len, step: StepParams::default() });
                     }
                 }
             }
@@ -333,13 +389,13 @@ impl Engine {
         // commands
         for cmd in std::mem::take(&mut s.cmds) {
             match cmd {
-                Cmd::NoteOn { ch, key, vel } => self.spawn(s, ch, key, vel, f32::MAX, true),
+                Cmd::NoteOn { ch, key, vel } => self.spawn(s, ch, key, vel, f32::MAX, true, StepParams::default()),
                 Cmd::NoteOff { ch, key } => {
                     for v in self.voices.iter_mut().filter(|v| v.live && v.channel == ch && v.key == key) {
                         v.release();
                     }
                 }
-                Cmd::Preview { ch, key } => self.spawn(s, ch, key, 0.8, 0.25, false),
+                Cmd::Preview { ch, key } => self.spawn(s, ch, key, 0.8, 0.25, false, StepParams::default()),
                 Cmd::Audition { ch, notes } => {
                     self.aud_ch = ch;
                     self.aud_notes = notes.into_iter().collect();
@@ -364,14 +420,16 @@ impl Engine {
         let mut done = 0;
         while done < frames {
             let n = CHUNK.min(frames - done);
+            self.gather_automation(s);
+            let tempo = self.tempo_now;
             // sequencer
             let in_count_in = s.playing && self.pre_roll_elapsed < self.pre_roll_total;
             s.counting_in = in_count_in;
             if in_count_in {
-                self.count_in(s, n);
+                self.count_in(n);
             } else if s.playing {
-                let tps = ticks_per_second(s.project.tempo);
-                let adv = n as f64 / samples_per_tick(self.sr as f64, s.project.tempo);
+                let tps = ticks_per_second(tempo);
+                let adv = n as f64 / samples_per_tick(self.sr as f64, tempo);
                 let (loop_start, loop_end) = if s.song_mode && s.loop_playback {
                     if let Some((ls, le)) = s.project.loop_range {
                         if ls < le {
@@ -411,7 +469,7 @@ impl Engine {
                 }
                 for t in trigs.drain(..) {
                     let gate = t.gate_ticks as f64 / tps;
-                    self.spawn(s, t.ch, t.key, t.vel, gate as f32, false);
+                    self.spawn(s, t.ch, t.key, t.vel, gate as f32, false, t.step);
                 }
                 if b >= loop_end && !s.loop_playback {
                     s.playing = false;
@@ -427,22 +485,8 @@ impl Engine {
                 b[1][..n].fill(0.0);
             }
             let mut active = [false; MIXER_TRACKS];
-            let eval_auto = s.song_mode && !s.project.automations.is_empty();
-            let auto_pos = s.pos_ticks;
-            let auto_val = |target: AutomationTarget| -> Option<f32> {
-                if !eval_auto {
-                    return None;
-                }
-                let mut found = None;
-                for lane in &s.project.automations {
-                    if lane.target == target {
-                        if let Some(v) = lane.value_at(auto_pos) {
-                            found = Some(v);
-                        }
-                    }
-                }
-                found
-            };
+            let auto = &self.auto_now;
+            let auto_val = |target: AutomationTarget| auto_lookup(auto, target);
             // voices
             for v in self.voices.iter_mut() {
                 let Some(c) = s.project.channels.get(v.channel) else {
@@ -451,14 +495,19 @@ impl Engine {
                 };
                 let cvol = auto_val(AutomationTarget::ChannelVolume(v.channel)).unwrap_or(c.volume);
                 let g = channel_gain(cvol) * 0.8; // headroom so a few channels at default don't clip
-                let (pl, pr) = pan_gains(c.pan);
+                let cpan = auto_val(AutomationTarget::ChannelPan(v.channel)).map_or(c.pan, |u| u * 2.0 - 1.0);
+                let (pl, pr) = pan_gains((cpan + v.pan).clamp(-1.0, 1.0));
+                // outside a cutoff automation clip the voice goes back to the channel's own cutoff
+                v.set_cutoff(auto_val(AutomationTarget::ChannelCutoff(v.channel)).unwrap_or(c.params.cutoff));
                 let ins = c.insert.min(MIXER_TRACKS - 1);
                 active[ins] = true;
                 let [bl, br] = &mut self.bufs[ins];
+                // a sampler reads the channel's shared audio in place: no copy, no allocation
+                let audio = c.sample.as_ref().and_then(|slot| slot.audio.as_ref());
                 for i in 0..n {
-                    let x = v.sample(self.sr) * g;
-                    bl[i] += x * pl;
-                    br[i] += x * pr;
+                    let (xl, xr) = v.sample_lr(self.sr, audio);
+                    bl[i] += xl * g * pl;
+                    br[i] += xr * g * pr;
                     if v.done {
                         break;
                     }
@@ -467,8 +516,15 @@ impl Engine {
             self.voices.retain(|v| !v.done);
             // inserts (topological order so bus routing & parallel aux sends feed downstream inserts cleanly)
             let any_solo = s.project.mixer.iter().skip(1).any(|m| m.solo);
-            let beat_samples = 60.0 / clamp_tempo(s.project.tempo) * self.sr;
+            let beat_samples = 60.0 / clamp_tempo(tempo) * self.sr;
             let order = mixer_process_order(&s.project.mixer);
+            // inserts whose output keys another insert's compressor (each is processed before its targets)
+            let mut sc_source = [false; MIXER_TRACKS];
+            for (t, m) in s.project.mixer.iter().enumerate().take(MIXER_INSERTS + 1).skip(1) {
+                if let Some(src) = valid_sidechain(t, m.comp_sidechain) {
+                    sc_source[src] = true;
+                }
+            }
             let mut tmp_l = [0.0f32; CHUNK];
             let mut tmp_r = [0.0f32; CHUNK];
             for idx in order {
@@ -483,6 +539,9 @@ impl Engine {
                 };
                 let wants_fx = has_active_fx(ins);
                 if !active[idx] && !(wants_fx && self.fx[idx].is_some()) {
+                    if sc_source[idx] {
+                        self.sc_key[idx][..n].fill(0.0);
+                    }
                     s.meters[idx][0] *= 0.9;
                     s.meters[idx][1] *= 0.9;
                     update_peak_hold(&mut s.peak_hold[idx], &mut self.peak_timer[idx], [0.0; 2]);
@@ -491,8 +550,9 @@ impl Engine {
                 {
                     let [bl, br] = &mut self.bufs[idx];
                     if wants_fx {
+                        let key = valid_sidechain(idx, ins.comp_sidechain).filter(|&src| sc_source[src]).map(|src| &self.sc_key[src][..n]);
                         let fx = self.fx[idx].get_or_insert_with(|| InsertFx::new(self.sr));
-                        fx.process_insert(&mut bl[..n], &mut br[..n], ins, live, beat_samples, self.sr);
+                        fx.process_insert(&mut bl[..n], &mut br[..n], ins, live, key, beat_samples, self.sr);
                     }
                 }
                 let g = fader_gain(vol);
@@ -519,6 +579,13 @@ impl Engine {
                         pk[1] = pk[1].max(r.abs());
                         tmp_l[i] = l;
                         tmp_r[i] = r;
+                    }
+                }
+                // The key is the track's output after its fader and pan, taken even while the track is
+                // muted or silenced by a solo, so a muted trigger track can still duck others.
+                if sc_source[idx] {
+                    for (k, (l, r)) in self.sc_key[idx][..n].iter_mut().zip(tmp_l[..n].iter().zip(&tmp_r[..n])) {
+                        *k = l.abs().max(r.abs());
                     }
                 }
                 if !silenced {
@@ -558,7 +625,7 @@ impl Engine {
             {
                 let [ml, mr] = &mut self.bufs[0];
                 let fx = self.fx[0].get_or_insert_with(|| InsertFx::new(self.sr));
-                fx.process_insert(&mut ml[..n], &mut mr[..n], mi, mi_live, beat_samples, self.sr);
+                fx.process_insert(&mut ml[..n], &mut mr[..n], mi, mi_live, None, beat_samples, self.sr);
             }
             let master_vol = auto_val(AutomationTarget::MasterVolume).unwrap_or(s.project.master_volume);
             let g = fader_gain(mi_vol) * fader_gain(master_vol);
@@ -628,9 +695,25 @@ fn update_peak_hold(hold: &mut [f32; 2], timer: &mut [u16; 2], pk: [f32; 2]) {
     }
 }
 
-/// Topological order of inserts 1..=MIXER_INSERTS so buses & aux sends run after their sources.
+/// The sidechain source of insert `target`, if it is one the mixer can use: another insert 1..=MIXER_INSERTS.
+fn valid_sidechain(target: usize, src: Option<usize>) -> Option<usize> {
+    src.filter(|&s| (1..=MIXER_INSERTS).contains(&target) && (1..=MIXER_INSERTS).contains(&s) && s != target)
+}
+
+/// Topological order of inserts 1..=MIXER_INSERTS so buses, aux sends and sidechain targets run after
+/// their sources.
 fn mixer_process_order(mixer: &[Insert]) -> [usize; MIXER_INSERTS] {
     let mut indeg = [0u16; MIXER_INSERTS + 1];
+    // sidechain links as linked lists on the stack: the first target keyed by each source, then the next
+    let mut sc_head = [0usize; MIXER_INSERTS + 1];
+    let mut sc_next = [0usize; MIXER_INSERTS + 1];
+    for (t, ins) in mixer.iter().enumerate().take(MIXER_INSERTS + 1).skip(1) {
+        if let Some(src) = valid_sidechain(t, ins.comp_sidechain) {
+            indeg[t] += 1;
+            sc_next[t] = sc_head[src];
+            sc_head[src] = t;
+        }
+    }
     for (idx, ins) in mixer.iter().enumerate().take(MIXER_INSERTS + 1).skip(1) {
         if ins.route_to > 0 && ins.route_to <= MIXER_INSERTS && ins.route_to != idx {
             indeg[ins.route_to] += 1;
@@ -656,7 +739,9 @@ fn mixer_process_order(mixer: &[Insert]) -> [usize; MIXER_INSERTS] {
         let u = order[head];
         head += 1;
         let ins = &mixer[u];
-        for dst in [Some(ins.route_to), ins.send_to].into_iter().flatten() {
+        // a send to the route's own target is one edge, as counted above
+        let send = ins.send_to.filter(|&s| s != ins.route_to);
+        for dst in [Some(ins.route_to), send].into_iter().flatten() {
             if dst > 0 && dst <= MIXER_INSERTS && dst != u && !queued[dst] {
                 indeg[dst] = indeg[dst].saturating_sub(1);
                 if indeg[dst] == 0 {
@@ -665,6 +750,18 @@ fn mixer_process_order(mixer: &[Insert]) -> [usize; MIXER_INSERTS] {
                     queued[dst] = true;
                 }
             }
+        }
+        let mut t = sc_head[u];
+        while t != 0 {
+            if !queued[t] {
+                indeg[t] = indeg[t].saturating_sub(1);
+                if indeg[t] == 0 {
+                    order[tail] = t;
+                    tail += 1;
+                    queued[t] = true;
+                }
+            }
+            t = sc_next[t];
         }
     }
     // Any remaining nodes (in case of a send cycle) are appended deterministically.
@@ -775,6 +872,28 @@ pub struct RenderedSong {
     /// Interleaved stereo samples in -1..1.
     pub pcm: Vec<f32>,
     pub play_frames: usize,
+    /// With tempo automation: (frame, playhead tick) at the start of every rendered block while the
+    /// song plays, ending with the song's end. Empty when the tempo is fixed.
+    marks: Vec<(usize, f64)>,
+    /// Ticks per second of the fixed tempo.
+    tps: f64,
+    rate: u32,
+}
+
+impl RenderedSong {
+    /// The frame at which song position `ticks` sounds.
+    pub fn frame_at(&self, ticks: u32) -> usize {
+        let t = f64::from(ticks);
+        if self.marks.is_empty() {
+            return (t / self.tps * f64::from(self.rate)).round() as usize;
+        }
+        let i = self.marks.partition_point(|m| m.1 < t);
+        match (i.checked_sub(1).and_then(|j| self.marks.get(j)), self.marks.get(i)) {
+            (Some(&(f0, t0)), Some(&(f1, t1))) => f0 + ((t - t0) / (t1 - t0).max(1e-9) * (f1 - f0) as f64).round() as usize,
+            (None, Some(&(f, _))) => f,
+            _ => self.play_frames,
+        }
+    }
 }
 
 /// Sample rates a WAV export can use.
@@ -818,10 +937,37 @@ fn render_song_at(project: &Project, rate: u32) -> RenderedSong {
     s.playing = true;
     s.loop_playback = false;
     let song_ticks = s.loop_len() as f64;
-    let secs = song_ticks / ticks_per_second(project.tempo) + 2.0;
-    let total = (secs * sr as f64) as usize;
-    let play_frames = (song_ticks / ticks_per_second(project.tempo) * sr as f64) as usize;
+    let tps = ticks_per_second(project.tempo);
     let mut engine = Engine::new(sr);
+    if project.has_tempo_automation() {
+        // The tempo moves, so the song's length is found by playing it: render in chunk-sized
+        // blocks, note where the playhead is at each, and stop 2 seconds after the song ends.
+        let block = CHUNK;
+        let mut buf = vec![0.0f32; block * 2];
+        let longest = (song_ticks / ticks_per_second(TEMPO_MIN) * sr as f64) as usize + block;
+        let mut pcm: Vec<f32> = Vec::new();
+        let mut marks = Vec::new();
+        let mut rendered = 0;
+        while s.playing && rendered < longest {
+            marks.push((rendered, s.pos_ticks));
+            engine.render(&mut s, &mut buf, 2);
+            pcm.extend_from_slice(&buf);
+            rendered += block;
+        }
+        let play_frames = rendered;
+        marks.push((play_frames, song_ticks));
+        let total = play_frames + 2 * rate as usize;
+        while rendered < total {
+            engine.render(&mut s, &mut buf, 2);
+            pcm.extend_from_slice(&buf);
+            rendered += block;
+        }
+        pcm.truncate(total * 2);
+        return RenderedSong { pcm, play_frames, marks, tps, rate };
+    }
+    let secs = song_ticks / tps + 2.0;
+    let total = (secs * sr as f64) as usize;
+    let play_frames = (song_ticks / tps * sr as f64) as usize;
     let mut pcm: Vec<f32> = Vec::with_capacity(total * 2 + 1024);
     let mut buf = vec![0.0f32; 512 * 2];
     let mut rendered = 0;
@@ -831,7 +977,7 @@ fn render_song_at(project: &Project, rate: u32) -> RenderedSong {
         rendered += 512;
     }
     pcm.truncate(total * 2);
-    RenderedSong { pcm, play_frames }
+    RenderedSong { pcm, play_frames, marks: Vec::new(), tps, rate }
 }
 
 /// Render the song, or the range in `opts`, to a stereo WAV file. A range keeps everything the
@@ -858,7 +1004,7 @@ pub fn export_wav_with(project: &Project, path: &std::path::Path, opts: &ExportO
     // The render is the whole song from tick 0, so a range is a slice of it: the sound that
     // already runs when the range starts is in the file too.
     let rendered = render_song_at(project, rate);
-    let frame_at = |ticks: u32| (ticks as f64 / tps * rate as f64).round() as usize;
+    let frame_at = |ticks: u32| rendered.frame_at(ticks);
     let (start, end) = match opts.range {
         None => (0, rendered.pcm.len() / 2),
         // the range ends where the song stops playing, then the tail
@@ -868,7 +1014,8 @@ pub fn export_wav_with(project: &Project, path: &std::path::Path, opts: &ExportO
     let play_frames = frame_at(to) - frame_at(from);
     let beats = (to - from) as f64 / PPQ as f64;
     let measured_bpm = measure_tempo(beats, play_frames as u64, rate);
-    Ok(ExportInfo { seconds: ((to - from) as f64 / tps + 2.0) as f32, measured_bpm })
+    let seconds = if project.has_tempo_automation() { play_frames as f64 / f64::from(rate) + 2.0 } else { (to - from) as f64 / tps + 2.0 };
+    Ok(ExportInfo { seconds: seconds as f32, measured_bpm })
 }
 
 /// Write interleaved stereo samples (in -1..1) as a PCM WAV file: 16-bit or 24-bit, little-endian,
@@ -956,6 +1103,41 @@ mod tests {
         assert_near(onset(&render_song(&p), 0), 4725);
         p.swing = 1.0;
         assert_near(onset(&render_song(&p), 0), 7087);
+    }
+
+    #[test]
+    fn step_shift_delays_only_that_step() {
+        let p = hat_project(4);
+        let plain = onset(&render_song(&p), 0).expect("the unshifted hat plays");
+        assert_near(Some(plain), 4 * 4725);
+        let mut shifted = hat_project(4);
+        shifted.patterns[0].data[HAT].set(StepParam::Shift, 4, 0.5);
+        let late = onset(&render_song(&shifted), 0).expect("the shifted hat plays");
+        assert!(late > plain + 2000, "shifted onset {late} should be about half a step after {plain}");
+        assert_near(Some(late), 4 * 4725 + 2362);
+    }
+
+    #[test]
+    fn a_shifted_last_step_still_plays_inside_its_pattern() {
+        let mut p = hat_project(15);
+        p.swing = 1.0;
+        p.patterns[0].data[HAT].set(StepParam::Shift, 15, STEP_SHIFT_MAX);
+        let hit = onset(&render_song(&p), 0).expect("the last step plays");
+        assert!(hit < BAR_FRAMES, "onset {hit} past the end of the one-bar clip");
+    }
+
+    #[test]
+    fn step_pan_and_pitch_change_the_sound() {
+        let mut left = hat_project(0);
+        left.patterns[0].data[HAT].set(StepParam::Pan, 0, -1.0);
+        let song = render_song(&left);
+        let (l, r) = song.pcm.chunks(2).fold((0.0f32, 0.0f32), |(l, r), f| (l.max(f[0].abs()), r.max(f[1].abs())));
+        assert!(l > 0.01 && r < l * 0.01, "a step panned hard left: left peak {l}, right peak {r}");
+        let mut kick = project_with_clip(1.0);
+        kick.patterns[0].data[0].steps[0] = 1.0;
+        let mut up = kick.clone();
+        up.patterns[0].data[0].set(StepParam::Pitch, 0, 12.0);
+        assert_ne!(render_song(&up).pcm, render_song(&kick).pcm, "a kick an octave up sounds different");
     }
 
     #[test]
@@ -1238,6 +1420,72 @@ mod tests {
         assert_eq!(song.play_frames, render_song(&hat_project(0)).play_frames);
     }
 
+    /// Root-mean-square of the left channel over frames `from..to`.
+    fn rms(song: &RenderedSong, from: usize, to: usize) -> f32 {
+        let sum: f32 = (from..to).map(|i| song.pcm[i * 2] * song.pcm[i * 2]).sum();
+        (sum / (to - from) as f32).sqrt()
+    }
+
+    /// A held pad on insert 2 with a compressor, and a kick on insert 1 at the half bar. The kick's
+    /// insert is muted, so the output is the pad alone; the kick can still key the compressor.
+    fn pad_and_kick(sidechain: Option<usize>) -> Project {
+        let mut p = project_with_clip(1.0);
+        let pad = p.add_channel(InstKind::Pad);
+        p.patterns[0].ensure_channels(p.channels.len());
+        p.channels[pad].insert = 2;
+        p.patterns[0].data[pad].notes.push(Note { key: 60, start: 0, len: BAR_TICKS, vel: 1.0, muted: false });
+        p.patterns[0].data[0].steps[8] = 1.0; // the kick, channel 0 on insert 1
+        p.mixer[1].mute = true;
+        p.mixer[2].slots[0] = Some(FxKind::Compressor);
+        p.mixer[2].compressor = Some(Compressor { threshold_db: -40.0, ratio: 20.0, attack_ms: 0.5, release_ms: 150.0, makeup_db: 0.0 });
+        p.mixer[2].comp_sidechain = sidechain;
+        p.sanitize();
+        p
+    }
+
+    #[test]
+    fn sidechain_kick_ducks_the_pad_when_it_hits() {
+        let hit = BAR_FRAMES / 2;
+        let (before, after) = ((hit - 8000, hit - 500), (hit + 300, hit + 4000));
+        let keyed = render_song(&pad_and_kick(Some(1)));
+        let (b, a) = (rms(&keyed, before.0, before.1), rms(&keyed, after.0, after.1));
+        assert!(b > 0.001, "the pad sounds before the kick: rms {b}");
+        assert!(a < b * 0.5, "the kick ducks the pad: rms {a} after vs {b} before");
+        // Without a sidechain the compressor follows the steady pad, and the kick changes nothing.
+        let plain = render_song(&pad_and_kick(None));
+        let (b, a) = (rms(&plain, before.0, before.1), rms(&plain, after.0, after.1));
+        assert!(a > b * 0.75, "no sidechain, no ducking: rms {a} after vs {b} before");
+    }
+
+    #[test]
+    fn sidechain_source_is_processed_before_its_target() {
+        let mut p = Project::empty();
+        // insert 3 keys insert 9: 9 must come first although its number is higher; 9 routes to 2 as well
+        p.mixer[3].comp_sidechain = Some(9);
+        p.mixer[9].route_to = 2;
+        let order = mixer_process_order(&p.mixer);
+        let at = |i: usize| order.iter().position(|&x| x == i).unwrap();
+        assert!(at(9) < at(3), "the source runs before its target");
+        assert!(at(9) < at(2), "routing still orders as before");
+        let mut seen = order.to_vec();
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=MIXER_INSERTS).collect::<Vec<_>>(), "every insert once");
+    }
+
+    #[test]
+    fn send_to_the_route_target_counts_once_in_the_order() {
+        let mut p = Project::empty();
+        // insert 2 routes and sends to 3, so 3 waits for 2 once; 3 is keyed by 4, which waits for 5
+        p.mixer[2].route_to = 3;
+        p.mixer[2].send_to = Some(3);
+        p.mixer[3].comp_sidechain = Some(4);
+        p.mixer[5].route_to = 4;
+        let order = mixer_process_order(&p.mixer);
+        let at = |i: usize| order.iter().position(|&x| x == i).unwrap();
+        assert!(at(5) < at(4) && at(4) < at(3), "the key source runs before its target: {order:?}");
+        assert!(at(2) < at(3));
+    }
+
     #[test]
     fn bus_routing_and_parallel_send_route_audio_through_destination() {
         // Route Hat (insert 3) -> Bus insert 10 -> mute insert 10 -> silence!
@@ -1327,7 +1575,7 @@ mod tests {
         let mut buf = vec![0.0f32; 512 * 2];
         e.render(&mut s, &mut buf, 2);
         assert_eq!(e.aud_notes.len(), 1, "the first note starts in the first chunk, the bar-later note waits");
-        assert!(!is_silent(&RenderedSong { pcm: buf.clone(), play_frames: 0 }), "the first note sounds at once");
+        assert!(!is_silent(&RenderedSong { pcm: buf.clone(), play_frames: 0, marks: Vec::new(), tps: 1.0, rate: SAMPLE_RATE }), "the first note sounds at once");
         let mut frames = 512;
         while !e.aud_notes.is_empty() && frames < 44100 * 10 {
             e.render(&mut s, &mut buf, 2);
@@ -1341,5 +1589,97 @@ mod tests {
         s.cmds.push(Cmd::Panic);
         e.render(&mut s, &mut buf, 2);
         assert!(e.aud_notes.is_empty(), "panic stops an audition");
+    }
+
+    /// Every hat step lit for one bar, so the level can be compared across the bar.
+    fn busy_hat_project() -> Project {
+        let mut p = project_with_clip(1.0);
+        p.patterns[0].data[HAT].steps.iter_mut().for_each(|v| *v = 1.0);
+        p
+    }
+
+    fn energy(song: &RenderedSong, from: usize, to: usize, ch: usize) -> f64 {
+        (from..to).map(|i| f64::from(song.pcm[i * 2 + ch]).powi(2)).sum()
+    }
+
+    #[test]
+    fn automation_clip_ramp_moves_master_volume() {
+        let mut p = busy_hat_project();
+        let mut clip = AutomationClip::flat(1, 0, BAR_TICKS, AutomationTarget::MasterVolume, 0.0);
+        clip.points = vec![AutoPoint { tick: 0, value: 0.0 }, AutoPoint { tick: BAR_TICKS, value: 1.0 }];
+        p.auto_clips.push(clip);
+        let song = render_song(&p);
+        let q = BAR_FRAMES / 4;
+        let (early, late) = (energy(&song, 0, q, 0), energy(&song, 3 * q, 4 * q, 0));
+        assert!(late > 0.0 && late > early * 4.0, "the later part must be louder: early {early}, late {late}");
+        // the same project without the clip is level across the bar
+        let flat = render_song(&busy_hat_project());
+        let (e2, l2) = (energy(&flat, 0, q, 0), energy(&flat, 3 * q, 4 * q, 0));
+        assert!(l2 < e2 * 2.0 && e2 < l2 * 2.0, "without automation: early {e2}, late {l2}");
+    }
+
+    #[test]
+    fn outside_an_automation_clip_the_parameter_keeps_its_value() {
+        let mut p = project_with_clip(2.0);
+        p.patterns[0].data[HAT].steps.iter_mut().for_each(|v| *v = 1.0);
+        // silence the second bar only
+        p.auto_clips.push(AutomationClip::flat(1, BAR_TICKS, BAR_TICKS, AutomationTarget::MasterVolume, 0.0));
+        let song = render_song(&p);
+        assert!(energy(&song, 0, BAR_FRAMES - 2000, 0) > 0.0, "bar 1 plays at the project's own volume");
+        assert_eq!(energy(&song, BAR_FRAMES + 200, 2 * BAR_FRAMES, 0), 0.0, "bar 2 is held at 0 by the clip");
+        // a muted clip, or a muted track, gives the value back
+        p.auto_clips[0].muted = true;
+        assert!(energy(&render_song(&p), BAR_FRAMES + 200, 2 * BAR_FRAMES, 0) > 0.0);
+        p.auto_clips[0].muted = false;
+        p.track_mutes[1] = true;
+        assert!(energy(&render_song(&p), BAR_FRAMES + 200, 2 * BAR_FRAMES, 0) > 0.0);
+    }
+
+    #[test]
+    fn automation_clip_wins_over_a_lane() {
+        let mut p = busy_hat_project();
+        p.automations.push(AutomationLane {
+            name: "lane".into(),
+            target: AutomationTarget::MasterVolume,
+            color: [1, 2, 3],
+            points: vec![AutoPoint { tick: 0, value: 0.0 }],
+            muted: false,
+        });
+        assert!(is_silent(&render_song(&p)));
+        p.auto_clips.push(AutomationClip::flat(0, 0, BAR_TICKS, AutomationTarget::MasterVolume, FADER_UNITY));
+        assert!(!is_silent(&render_song(&p)));
+    }
+
+    #[test]
+    fn tempo_automation_changes_the_song_length() {
+        let mut p = busy_hat_project();
+        p.auto_clips.push(AutomationClip::flat(1, 0, BAR_TICKS, AutomationTarget::Tempo, tempo_to_unit(2.0 * DEFAULT_TEMPO)));
+        let song = render_song(&p);
+        assert!(song.play_frames.abs_diff(BAR_FRAMES / 2) <= 2 * CHUNK, "a bar at double tempo took {} frames", song.play_frames);
+        assert_eq!(song.pcm.len() / 2, song.play_frames + 2 * SAMPLE_RATE as usize);
+        assert!(song.frame_at(BAR_TICKS / 2).abs_diff(BAR_FRAMES / 4) <= 2 * CHUNK);
+    }
+
+    #[test]
+    fn channel_pan_and_cutoff_automation_reach_the_voices() {
+        let mut p = busy_hat_project();
+        p.auto_clips.push(AutomationClip::flat(1, 0, BAR_TICKS, AutomationTarget::ChannelPan(HAT), 0.0));
+        let song = render_song(&p);
+        let (l, r) = (energy(&song, 0, BAR_FRAMES, 0), energy(&song, 0, BAR_FRAMES, 1));
+        assert!(l > 0.0 && r < l * 1e-3, "hard left: left {l}, right {r}");
+
+        let mut p = project_with_clip(1.0);
+        let bass = p.add_channel(InstKind::Bass);
+        p.patterns[0].ensure_channels(p.channels.len());
+        p.patterns[0].data[bass].notes.push(Note { key: 48, start: 0, len: BAR_TICKS, vel: 1.0, muted: false });
+        p.channels[bass].params.cutoff = 1.0;
+        let open = render_song(&p);
+        p.auto_clips.push(AutomationClip::flat(1, 0, BAR_TICKS, AutomationTarget::ChannelCutoff(bass), 0.0));
+        let closed = render_song(&p);
+        assert_ne!(open.pcm, closed.pcm, "the automated cutoff changes the sound");
+        // it sounds the same as the cutoff set to that value on the channel
+        p.auto_clips.clear();
+        p.channels[bass].params.cutoff = 0.0;
+        assert_eq!(render_song(&p).pcm, closed.pcm);
     }
 }

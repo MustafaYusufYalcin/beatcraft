@@ -26,7 +26,7 @@ fn list_prints_every_command() {
     let o = cli(&["list"]);
     assert!(o.status.success());
     let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
-    assert_eq!(v.as_array().unwrap().len(), 28, "update the command count in README.md and the wiki");
+    assert_eq!(v.as_array().unwrap().len(), 43, "update the command count in README.md and the wiki");
 }
 
 #[test]
@@ -245,6 +245,36 @@ fn confined_mcp_server_stays_inside_its_roots() {
 }
 
 #[test]
+fn confined_mcp_server_checks_midi_paths() {
+    let root = temp_dir("midiroot");
+    let outside = temp_dir("midioutside");
+    let p = |f: &PathBuf| f.to_str().unwrap().to_string();
+    let (inside_mid, out_mid, out_read) = (root.join("a.mid"), outside.join("b.mid"), outside.join("c.mid"));
+    // a file outside the roots to try to read
+    let seed = outside.join("seed.json");
+    assert!(cli(&["run", seed.to_str().unwrap(), "step.set", r#"{"pattern":0,"channel":0,"step":0}"#]).status.success());
+    assert!(cli(&["run", seed.to_str().unwrap(), "song.export_midi", &json!({"path": p(&out_read), "pattern": 0}).to_string()]).status.success());
+    let lines = [
+        call(1, "execute", json!({"command": "step.set", "params": {"pattern": 0, "channel": 0, "step": 0}})),
+        call(2, "execute", json!({"command": "song.export_midi", "params": {"path": p(&inside_mid), "pattern": 0}})),
+        call(3, "execute", json!({"command": "song.import_midi", "params": {"path": p(&inside_mid)}})),
+        call(4, "execute", json!({"command": "song.export_midi", "params": {"path": p(&out_mid), "pattern": 0}})),
+        call(5, "batch", json!({"steps": [{"command": "song.import_midi", "params": {"path": p(&out_read)}}]})),
+    ];
+    let args = ["--automation-read-root", root.to_str().unwrap(), "--automation-write-root", root.to_str().unwrap()];
+    let r = mcp_run(&args, &lines);
+    for id in 1..=3 {
+        assert!(!is_error(reply(&r, id)), "id {id}: {}", text_of(reply(&r, id)));
+    }
+    for id in 4..=5 {
+        assert!(text_of(reply(&r, id)).contains("automation path rejected"), "id {id}: {}", text_of(reply(&r, id)));
+    }
+    assert!(inside_mid.exists() && !out_mid.exists());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn confined_server_refuses_dotdot_and_symlink_escapes() {
     let root = temp_dir("root2");
     let outside = temp_dir("outside2");
@@ -305,4 +335,45 @@ fn bad_mcp_arguments_exit_with_usage_error() {
         assert!(o.stdout.is_empty(), "{args:?}");
         assert!(!stderr(&o).is_empty());
     }
+}
+
+/// A short mono sine WAV, written for the test (no audio file ships with the project).
+fn write_test_wav(path: &std::path::Path) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: 22050, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..2205 {
+        w.write_sample(((i as f32 * 0.1).sin() * 12000.0) as i16).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn confined_server_reads_samples_only_inside_its_read_roots() {
+    let root = temp_dir("sroot");
+    let outside = temp_dir("soutside");
+    let (inside_wav, outside_wav) = (root.join("in.wav"), outside.join("out.wav"));
+    write_test_wav(&inside_wav);
+    write_test_wav(&outside_wav);
+    // a project made unconfined that names a sample outside the roots
+    let project = root.join("p.beatcraft.json");
+    let o = cli(&["run", project.to_str().unwrap(), "channel.load_sample", &json!({"channel": 0, "path": outside_wav.to_str().unwrap()}).to_string()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let lines = [
+        call(1, "open_project", json!({"path": project.to_str().unwrap()})),
+        call(2, "execute", json!({"command": "channel.load_sample", "params": {"channel": 1, "path": outside_wav.to_str().unwrap()}})),
+        call(3, "execute", json!({"command": "channel.load_sample", "params": {"channel": 1, "path": inside_wav.to_str().unwrap()}})),
+    ];
+    let args = ["--automation-read-root", root.to_str().unwrap(), "--automation-write-root", root.to_str().unwrap()];
+    let r = mcp_run(&args, &lines);
+    let opened: Value = serde_json::from_str(&text_of(reply(&r, 1))).unwrap();
+    let slot = &opened["channels"][0]["sample"];
+    assert_eq!(slot["loaded"], json!(false), "{opened}");
+    assert!(slot["error"].as_str().unwrap_or("").contains("automation path rejected"), "{slot}");
+    assert!(is_error(reply(&r, 2)));
+    assert!(text_of(reply(&r, 2)).contains("automation path rejected"), "{}", text_of(reply(&r, 2)));
+    assert!(!is_error(reply(&r, 3)), "{}", text_of(reply(&r, 3)));
+    let loaded: Value = serde_json::from_str(&text_of(reply(&r, 3))).unwrap();
+    assert_eq!(loaded["sample"]["loaded"], json!(true));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
 }

@@ -16,10 +16,11 @@ files in by path:
 #[path = "../model.rs"]    mod model;
 #[path = "../synth.rs"]    mod synth;
 #[path = "../engine.rs"]   mod engine;
+#[path = "../sample.rs"]   mod sample;
 #[path = "../commands.rs"] mod commands;
 ```
 
-So `model.rs`, `synth.rs` and `engine.rs` are compiled once into each binary. `commands.rs` is
+So `model.rs`, `sample.rs`, `synth.rs` and `engine.rs` are compiled once into each binary. `commands.rs` is
 compiled only into `beatcraft-cli`; the app does not use it. Shared modules must therefore compile
 in both, and the unit tests run once, through the CLI binary (see [Testing](Testing)).
 
@@ -28,9 +29,11 @@ in both, and the unit tests run once, through the CLI binary (see [Testing](Test
 | File | What it holds |
 |---|---|
 | `src/model.rs` | Project data (channels, patterns, notes, clips, mixer), the timing and gain rules, `Project::demo`, `sanitize` and `from_json` |
-| `src/synth.rs` | The instrument voices (`Voice`), the random source, the filter and the insert effects (`InsertFx`) |
+| `src/synth.rs` | The instrument voices (`Voice`, including the sampler and the channel LFO), the random source, the filter and the insert effects (`InsertFx`) |
+| `src/sample.rs` | Reading a WAV file (with `hound`) into shared, immutable audio (`SampleAudio`) for sampler channels |
 | `src/engine.rs` | `Shared` (state shared with the audio thread), `Engine` (sequencer and mixer), audio output, `render_song` and `export_wav` |
-| `src/commands.rs` | The 28 commands (`COMMANDS`, `run`, `info`) |
+| `src/commands.rs` | The 43 commands (`COMMANDS`, `run`, `info`) |
+| `src/midi.rs` | Standard MIDI File export and import, on bytes (`export_bytes`, `import_bytes`), built on the `midly` crate. Not built for the browser |
 | `src/bin/beatcraft-cli.rs` | The CLI arguments, loading and saving files, the MCP server |
 | `src/main.rs` | Start-up arguments, window options, and the WebAssembly entry point |
 | `src/app.rs` | The `App` state, top bar and transport, keyboard, browser panel, save, load and export, tap tempo |
