@@ -58,7 +58,7 @@ BeatCraft is **early alpha**. Today it can:
 - **Make sound:** eleven built-in instruments (kick, snare, clap, hats, tom, sub bass, saw lead,
   pad, pluck, e-keys), all synthesised; play the selected channel from the computer keyboard.
 - **Save and share:** projects as `.beatcraft.json`, the song rendered to a 44.1 kHz WAV file.
-- **Automate:** 19 commands from the CLI and an MCP server.
+- **Automate:** 28 commands from the CLI and an MCP server.
 - **Run anywhere:** native on macOS, Windows and Linux, and in the browser (WebAssembly).
 
 Not yet: audio recording, sample loading, automation clips, MIDI input, plugins.

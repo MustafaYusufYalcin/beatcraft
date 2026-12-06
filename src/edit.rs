@@ -26,8 +26,16 @@ impl History {
     }
 
     /// Records the change since the last settle as one step. Returns true if it recorded one.
+    /// A change to the transport settings alone (metronome, count-in) is not an edit: it is taken
+    /// into the base without a step.
     pub fn settle(&mut self, now: &Project) -> bool {
         if *now == self.base {
+            return false;
+        }
+        let mut same_edit = self.base.clone();
+        same_edit.set_transport(now.transport());
+        if same_edit == *now {
+            self.base = same_edit;
             return false;
         }
         let prev = std::mem::replace(&mut self.base, now.clone());
@@ -42,7 +50,8 @@ impl History {
     /// Steps back. `now` is settled first, so an unsettled change is undone rather than lost.
     pub fn undo(&mut self, now: &Project) -> Option<Project> {
         self.settle(now);
-        let prev = self.undo.pop()?;
+        let mut prev = self.undo.pop()?;
+        prev.set_transport(now.transport());
         let cur = std::mem::replace(&mut self.base, prev.clone());
         self.redo.push(cur);
         Some(prev)
@@ -53,7 +62,8 @@ impl History {
             // a new edit since the last undo ends the redo chain
             return None;
         }
-        let next = self.redo.pop()?;
+        let mut next = self.redo.pop()?;
+        next.set_transport(now.transport());
         let cur = std::mem::replace(&mut self.base, next.clone());
         self.undo.push(cur);
         Some(next)
@@ -243,6 +253,14 @@ pub fn duplicate_selected<T: Timed>(items: &mut Vec<T>, sel: &Selection, snap: S
     Selection::from((from..items.len()).collect())
 }
 
+/// The length of a note resized by `delta` ticks. It never drops below `min_len` and never runs
+/// past the end of the song. A note that starts near the end still gets `min_len`, so the clamp
+/// bounds never cross.
+pub fn resized_len(len: u32, delta: i64, start: u32, min_len: u32) -> u32 {
+    let max_len = MAX_TICKS.saturating_sub(start).max(min_len);
+    (len as i64 + delta).clamp(min_len as i64, max_len as i64) as u32
+}
+
 /// Limits a shift of `by` so items spanning `lo..=hi` stay within `min..=max`. The whole
 /// group stops together, so relative positions are kept; a group already outside the range
 /// is never pushed further out, and the bounds can never cross.
@@ -288,12 +306,428 @@ pub fn clips_in_rect(clips: &[Clip], t0: u32, t1: u32, tr0: usize, tr1: usize) -
     Selection::from(clips.iter().enumerate().filter(|(_, c)| c.start < t1 && c.start + c.len > t0 && c.track >= tr0 && c.track <= tr1).map(|(i, _)| i).collect())
 }
 
+/// Musical scales for piano-roll highlighting and snap-to-scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scale {
+    Off,
+    Major,
+    Minor,
+    HarmonicMinor,
+    Dorian,
+    PentatonicMinor,
+    Blues,
+}
+
+impl Scale {
+    pub const ALL: [Scale; 7] = [Scale::Off, Scale::Major, Scale::Minor, Scale::HarmonicMinor, Scale::Dorian, Scale::PentatonicMinor, Scale::Blues];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Scale::Off => "Off",
+            Scale::Major => "Major",
+            Scale::Minor => "Minor",
+            Scale::HarmonicMinor => "Harmonic minor",
+            Scale::Dorian => "Dorian",
+            Scale::PentatonicMinor => "Pentatonic min",
+            Scale::Blues => "Blues",
+        }
+    }
+
+    pub fn intervals(self) -> &'static [u8] {
+        match self {
+            Scale::Off => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            Scale::Major => &[0, 2, 4, 5, 7, 9, 11],
+            Scale::Minor => &[0, 2, 3, 5, 7, 8, 10],
+            Scale::HarmonicMinor => &[0, 2, 3, 5, 7, 8, 11],
+            Scale::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+            Scale::PentatonicMinor => &[0, 3, 5, 7, 10],
+            Scale::Blues => &[0, 3, 5, 6, 7, 10],
+        }
+    }
+
+    pub fn contains(self, root: u8, key: u8) -> bool {
+        if self == Scale::Off {
+            return true;
+        }
+        let pc = (key + 12 - (root % 12)) % 12;
+        self.intervals().contains(&pc)
+    }
+
+    pub fn snap_key(self, root: u8, key: u8, min_key: u8, max_key: u8) -> u8 {
+        if self == Scale::Off || self.contains(root, key) {
+            return key.clamp(min_key, max_key);
+        }
+        for d in 1..=6u8 {
+            if key + d <= max_key && self.contains(root, key + d) {
+                return key + d;
+            }
+            if key >= min_key + d && self.contains(root, key - d) {
+                return key - d;
+            }
+        }
+        key.clamp(min_key, max_key)
+    }
+}
+
+/// Chord stamp intervals relative to the clicked root key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChordStamp {
+    Single,
+    Major,
+    Minor,
+    Maj7,
+    Min7,
+    Dom7,
+    Sus4,
+    Power,
+}
+
+impl ChordStamp {
+    pub const ALL: [ChordStamp; 8] =
+        [ChordStamp::Single, ChordStamp::Major, ChordStamp::Minor, ChordStamp::Maj7, ChordStamp::Min7, ChordStamp::Dom7, ChordStamp::Sus4, ChordStamp::Power];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChordStamp::Single => "Note",
+            ChordStamp::Major => "Major",
+            ChordStamp::Minor => "Minor",
+            ChordStamp::Maj7 => "Maj7",
+            ChordStamp::Min7 => "Min7",
+            ChordStamp::Dom7 => "Dom7",
+            ChordStamp::Sus4 => "Sus4",
+            ChordStamp::Power => "5th",
+        }
+    }
+
+    pub fn intervals(self) -> &'static [u8] {
+        match self {
+            ChordStamp::Single => &[0],
+            ChordStamp::Major => &[0, 4, 7],
+            ChordStamp::Minor => &[0, 3, 7],
+            ChordStamp::Maj7 => &[0, 4, 7, 11],
+            ChordStamp::Min7 => &[0, 3, 7, 10],
+            ChordStamp::Dom7 => &[0, 4, 7, 10],
+            ChordStamp::Sus4 => &[0, 5, 7],
+            ChordStamp::Power => &[0, 7],
+        }
+    }
+}
+
+fn target_indices(len: usize, sel: &Selection) -> Vec<usize> {
+    if sel.is_empty() {
+        (0..len).collect()
+    } else {
+        sel.indexes().iter().copied().filter(|&i| i < len).collect()
+    }
+}
+
+/// Slices any note that strictly spans across `tick` (and optionally matches `key_range`).
+/// Returns the number of splits made.
+pub fn slice_notes(notes: &mut Vec<Note>, tick: u32, key_range: Option<(u8, u8)>) -> usize {
+    let mut added = Vec::new();
+    for n in notes.iter_mut() {
+        if let Some((lo, hi)) = key_range {
+            if n.key < lo || n.key > hi {
+                continue;
+            }
+        }
+        if tick > n.start && tick < n.start + n.len {
+            let right_len = (n.start + n.len) - tick;
+            n.len = tick - n.start;
+            added.push(Note { key: n.key, start: tick, len: right_len, vel: n.vel, muted: n.muted });
+        }
+    }
+    let count = added.len();
+    notes.extend(added);
+    count
+}
+
+/// Splits targeted notes into equal chunks of `step_ticks` (at least 1).
+pub fn chop_notes(notes: &mut Vec<Note>, sel: &Selection, step_ticks: u32) -> Selection {
+    let step = step_ticks.max(1);
+    let targets = target_indices(notes.len(), sel);
+    let mut out = Vec::new();
+    let mut new_sel = Vec::new();
+    for (i, n) in notes.iter().copied().enumerate() {
+        if targets.binary_search(&i).is_ok() && n.len > step {
+            let mut pos = n.start;
+            let end = n.start + n.len;
+            while pos < end {
+                let len = (end - pos).min(step);
+                new_sel.push(out.len());
+                out.push(Note { start: pos, len, ..n });
+                pos += len;
+            }
+        } else {
+            if targets.binary_search(&i).is_ok() {
+                new_sel.push(out.len());
+            }
+            out.push(n);
+        }
+    }
+    *notes = out;
+    if sel.is_empty() {
+        Selection::default()
+    } else {
+        Selection::from(new_sel)
+    }
+}
+
+/// Extends each targeted note so it reaches the start of the next later targeted note.
+pub fn legato_notes(notes: &mut [Note], sel: &Selection) {
+    let mut targets = target_indices(notes.len(), sel);
+    targets.sort_by_key(|&i| notes[i].start);
+    let starts: Vec<u32> = targets.iter().map(|&i| notes[i].start).collect();
+    for (pos, &i) in targets.iter().enumerate() {
+        let cur = notes[i].start;
+        if let Some(&next) = starts[pos + 1..].iter().find(|&&s| s > cur) {
+            notes[i].len = (next - cur).max(1);
+        }
+    }
+}
+
+/// Reverses targeted notes in time within their bounding span.
+pub fn flip_horizontal(notes: &mut [Note], sel: &Selection) {
+    let targets = target_indices(notes.len(), sel);
+    let (Some(lo), Some(hi)) = (targets.iter().map(|&i| notes[i].start).min(), targets.iter().map(|&i| notes[i].start + notes[i].len).max()) else {
+        return;
+    };
+    for i in targets {
+        let n = &mut notes[i];
+        n.start = lo + hi.saturating_sub(n.start + n.len);
+    }
+}
+
+/// Inverts targeted note pitches around their own midpoint, clamped to `min_key..=max_key`.
+pub fn flip_vertical(notes: &mut [Note], sel: &Selection, min_key: u8, max_key: u8) {
+    let targets = target_indices(notes.len(), sel);
+    let (Some(lo), Some(hi)) = (targets.iter().map(|&i| notes[i].key as i32).min(), targets.iter().map(|&i| notes[i].key as i32).max()) else {
+        return;
+    };
+    for i in targets {
+        let k = lo + hi - notes[i].key as i32;
+        notes[i].key = k.clamp(min_key as i32, max_key as i32) as u8;
+    }
+}
+
+/// Turns chords (notes starting at the same tick) into ascending arpeggiated steps.
+pub fn arpeggiate_notes(notes: &mut Vec<Note>, sel: &Selection, step_ticks: u32) -> Selection {
+    let step = step_ticks.max(1);
+    let targets = target_indices(notes.len(), sel);
+    if targets.is_empty() {
+        return Selection::default();
+    }
+    // Group targeted notes by start tick.
+    let mut by_start: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for &i in &targets {
+        by_start.entry(notes[i].start).or_default().push(i);
+    }
+    let mut untouched = Vec::new();
+    for (i, n) in notes.iter().copied().enumerate() {
+        if targets.binary_search(&i).is_err() {
+            untouched.push(n);
+        }
+    }
+    let mut new_sel = Vec::new();
+    for (start, mut group) in by_start {
+        group.sort_by_key(|&i| notes[i].key);
+        let span = group.iter().map(|&i| notes[i].len).max().unwrap_or(step);
+        let count = group.len();
+        let mut pos = 0u32;
+        let mut idx = 0usize;
+        while pos < span {
+            let n0 = notes[group[idx % count]];
+            let len = (span - pos).min(step);
+            new_sel.push(untouched.len());
+            untouched.push(Note { start: (start + pos).min(MAX_TICKS - 1), len, ..n0 });
+            pos += step;
+            idx += 1;
+        }
+    }
+    *notes = untouched;
+    if sel.is_empty() {
+        Selection::default()
+    } else {
+        Selection::from(new_sel)
+    }
+}
+
+/// Staggers simultaneous chord notes by `offset_ticks` each (low to high).
+pub fn strum_notes(notes: &mut [Note], sel: &Selection, offset_ticks: u32) {
+    let targets = target_indices(notes.len(), sel);
+    let mut by_start: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for &i in &targets {
+        by_start.entry(notes[i].start).or_default().push(i);
+    }
+    for (_, mut group) in by_start {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by_key(|&i| notes[i].key);
+        for (rank, i) in group.into_iter().enumerate() {
+            let shift = rank as u32 * offset_ticks;
+            let n = &mut notes[i];
+            if shift < n.len && n.start + shift < MAX_TICKS {
+                n.start += shift;
+                n.len = (n.len - shift).max(1);
+            }
+        }
+    }
+}
+
+/// Adds gentle deterministic velocity and micro-timing variation to targeted notes.
+pub fn humanize_notes(notes: &mut [Note], sel: &Selection, mut seed: u32) {
+    let targets = target_indices(notes.len(), sel);
+    let mut next_f = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((seed >> 16) as f32 / 65535.0) * 2.0 - 1.0
+    };
+    for i in targets {
+        let n = &mut notes[i];
+        let dv = next_f() * 0.12;
+        let dt = (next_f() * 3.0).round() as i64;
+        n.vel = (n.vel + dv).clamp(0.1, 1.0);
+        n.start = (n.start as i64 + dt).clamp(0, (MAX_TICKS - n.len) as i64) as u32;
+    }
+}
+
+/// Slices any clip spanning strictly across `tick` (on matching tracks, if given), setting
+/// the right piece's `offset` so the pattern continues cleanly from the cut point.
+pub fn slice_clips(clips: &mut Vec<Clip>, patterns: &[Pattern], tick: u32, track_range: Option<(usize, usize)>) -> usize {
+    let mut added = Vec::new();
+    for c in clips.iter_mut() {
+        if let Some((lo, hi)) = track_range {
+            if c.track < lo || c.track > hi {
+                continue;
+            }
+        }
+        if tick > c.start && tick < c.start + c.len {
+            let left_len = tick - c.start;
+            let right_len = (c.start + c.len) - tick;
+            let plen = patterns.get(c.pattern).map(|p| p.length_ticks().max(1)).unwrap_or(BAR_TICKS);
+            let right_offset = (c.offset + left_len) % plen;
+            c.len = left_len;
+            added.push(Clip { track: c.track, pattern: c.pattern, start: tick, len: right_len, offset: right_offset, muted: c.muted });
+        }
+    }
+    let count = added.len();
+    clips.extend(added);
+    count
+}
+
+/// A rectangle of channel-rack steps, inclusive at both ends: channels `ch0..=ch1`, steps `s0..=s1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepRect {
+    pub ch0: usize,
+    pub ch1: usize,
+    pub s0: usize,
+    pub s1: usize,
+}
+
+impl StepRect {
+    /// The rectangle spanned by two corner cells given as (channel, step), in either order.
+    pub fn between(a: (usize, usize), b: (usize, usize)) -> Self {
+        Self { ch0: a.0.min(b.0), ch1: a.0.max(b.0), s0: a.1.min(b.1), s1: a.1.max(b.1) }
+    }
+
+    /// Every step of every channel in a pattern with `channels` channels and `steps` steps.
+    pub fn all(channels: usize, steps: usize) -> Option<Self> {
+        (channels > 0 && steps > 0).then(|| Self { ch0: 0, ch1: channels - 1, s0: 0, s1: steps - 1 })
+    }
+
+    pub fn contains(&self, ch: usize, step: usize) -> bool {
+        (self.ch0..=self.ch1).contains(&ch) && (self.s0..=self.s1).contains(&step)
+    }
+
+    /// The top-left cell, where a paste lands.
+    pub fn origin(&self) -> (usize, usize) {
+        (self.ch0, self.s0)
+    }
+
+    /// The part of the rectangle inside a pattern of `channels` channels and `steps` steps;
+    /// None when no cell is inside.
+    pub fn clipped(&self, channels: usize, steps: usize) -> Option<Self> {
+        if channels == 0 || steps == 0 || self.ch0 >= channels || self.s0 >= steps {
+            return None;
+        }
+        Some(Self { ch0: self.ch0, ch1: self.ch1.min(channels - 1), s0: self.s0, s1: self.s1.min(steps - 1) })
+    }
+}
+
+/// Step velocities copied from the channel rack: one row per channel (from the top), one column per step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepClip {
+    pub rows: Vec<Vec<f32>>,
+}
+
+impl StepClip {
+    pub fn is_empty(&self) -> bool {
+        self.rows.iter().all(Vec::is_empty)
+    }
+
+    /// Number of channels and of steps the clip covers.
+    pub fn size(&self) -> (usize, usize) {
+        (self.rows.len(), self.rows.iter().map(Vec::len).max().unwrap_or(0))
+    }
+}
+
+/// Copies the velocities inside `rect` (clipped to the pattern). Off steps are copied too, so a
+/// paste over a filled area clears the cells that were empty in the copy.
+pub fn copy_steps(data: &[ChannelPattern], rect: StepRect, steps: usize) -> StepClip {
+    let Some(r) = rect.clipped(data.len(), steps) else { return StepClip::default() };
+    let rows = (r.ch0..=r.ch1).map(|ch| (r.s0..=r.s1).map(|s| data[ch].steps.get(s).copied().unwrap_or(0.0)).collect()).collect();
+    StepClip { rows }
+}
+
+/// Writes `clip` with its top-left cell at `at` (channel, step). Cells that fall outside the
+/// pattern are dropped. Returns the rectangle written, or None when nothing landed inside.
+pub fn paste_steps(data: &mut [ChannelPattern], clip: &StepClip, at: (usize, usize), steps: usize) -> Option<StepRect> {
+    let (ch0, s0) = at;
+    let (rows, width) = clip.size();
+    if rows == 0 || width == 0 {
+        return None;
+    }
+    let whole = StepRect { ch0, ch1: ch0.saturating_add(rows - 1), s0, s1: s0.saturating_add(width - 1) };
+    let r = whole.clipped(data.len(), steps)?;
+    for ch in r.ch0..=r.ch1 {
+        let row = &clip.rows[ch - ch0];
+        for s in r.s0..=r.s1 {
+            if let Some(cell) = data[ch].steps.get_mut(s) {
+                *cell = row.get(s - s0).copied().unwrap_or(0.0);
+            }
+        }
+    }
+    Some(r)
+}
+
+/// Turns off every step inside `rect` (clipped to the pattern).
+pub fn clear_steps(data: &mut [ChannelPattern], rect: StepRect, steps: usize) {
+    let Some(r) = rect.clipped(data.len(), steps) else { return };
+    for d in &mut data[r.ch0..=r.ch1] {
+        for v in d.steps.iter_mut().take(r.s1 + 1).skip(r.s0) {
+            *v = 0.0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn resized_len_never_panics_near_the_song_end() {
+        // a note starting 3 ticks before the song's end: the snap minimum (12) is above the room left
+        let start = MAX_TICKS - 3;
+        assert_eq!(resized_len(3, 50, start, 12), 12);
+        assert_eq!(resized_len(3, -50, start, 12), 12);
+        // away from the end, the note grows and shrinks but not below the minimum or past the end
+        assert_eq!(resized_len(96, 48, 0, 12), 144);
+        assert_eq!(resized_len(96, -200, 0, 12), 12);
+        assert_eq!(resized_len(96, 1_000_000_000, MAX_TICKS - 100, 12), 100);
+    }
+
     fn n(key: u8, start: u32, len: u32) -> Note {
-        Note { key, start, len, vel: 0.8 }
+        Note { key, start, len, vel: 0.8, muted: false }
     }
 
     #[test]
@@ -317,6 +751,24 @@ mod tests {
         let fwd2 = h.redo(&fwd).unwrap();
         assert_eq!(fwd2.name, "Beat");
         assert!(h.redo(&fwd2).is_none());
+    }
+
+    #[test]
+    fn transport_settings_are_not_undo_steps_and_undo_keeps_them() {
+        let mut p = Project::empty();
+        let mut h = History::new(&p);
+        p.name = "Beat".into();
+        assert!(h.settle(&p));
+        p.metronome = true; // the MET button and the count-in button are not edits
+        assert!(!h.settle(&p), "a transport change alone is no step");
+        p.count_in_bars = 2;
+        assert!(!h.settle(&p));
+        assert!(h.can_undo());
+        let back = h.undo(&p).unwrap();
+        assert_eq!(back.name, "Untitled");
+        assert_eq!((back.metronome, back.count_in_bars), (true, 2), "undo keeps the transport as it is now");
+        let fwd = h.redo(&back).unwrap();
+        assert_eq!((fwd.name.as_str(), fwd.transport()), ("Beat", (true, 2)));
     }
 
     #[test]
@@ -446,14 +898,157 @@ mod tests {
         let notes = vec![n(60, 0, 24), n(62, 48, 24), n(72, 48, 24)];
         assert_eq!(notes_in_rect(&notes, 20, 50, 58, 64).indexes(), &[0, 1]);
         let clips = vec![
-            Clip { track: 0, pattern: 0, start: 0, len: BAR_TICKS },
-            Clip { track: 2, pattern: 0, start: BAR_TICKS, len: BAR_TICKS },
-            Clip { track: 5, pattern: 0, start: 0, len: BAR_TICKS },
+            Clip { track: 0, pattern: 0, start: 0, len: BAR_TICKS, offset: 0, muted: false },
+            Clip { track: 2, pattern: 0, start: BAR_TICKS, len: BAR_TICKS, offset: 0, muted: false },
+            Clip { track: 5, pattern: 0, start: 0, len: BAR_TICKS, offset: 0, muted: false },
         ];
         assert_eq!(clips_in_rect(&clips, 0, BAR_TICKS + 1, 0, 3).indexes(), &[0, 1]);
         let mut cl = clips.clone();
         let dup = duplicate_selected(&mut cl, &Selection::from(vec![1]), Snap::Bar);
         assert_eq!(cl[dup.indexes()[0]].start, BAR_TICKS * 2);
         assert_eq!(cl[3].track, 2);
+    }
+
+    #[test]
+    fn slice_chop_legato_flip_arp_strum_and_scales() {
+        // Slice notes
+        let mut notes = vec![n(60, 0, 96)];
+        assert_eq!(slice_notes(&mut notes, 48, None), 1);
+        assert_eq!(notes.len(), 2);
+        assert_eq!((notes[0].len, notes[1].start, notes[1].len), (48, 48, 48));
+
+        // Chop notes
+        let mut notes = vec![n(60, 0, 96)];
+        chop_notes(&mut notes, &Selection::default(), 24);
+        assert_eq!(notes.len(), 4);
+        assert_eq!(notes[3].start, 72);
+
+        // Legato
+        let mut notes = vec![n(60, 0, 24), n(64, 96, 24)];
+        legato_notes(&mut notes, &Selection::default());
+        assert_eq!(notes[0].len, 96);
+
+        // Flip horizontal & vertical
+        let mut notes = vec![n(60, 0, 24), n(72, 72, 24)];
+        flip_horizontal(&mut notes, &Selection::default());
+        assert_eq!((notes[0].start, notes[1].start), (72, 0));
+        flip_vertical(&mut notes, &Selection::default(), 24, 107);
+        assert_eq!((notes[0].key, notes[1].key), (72, 60));
+
+        // Arpeggiate & Strum
+        let mut chord = vec![n(60, 0, 72), n(64, 0, 72), n(67, 0, 72)];
+        strum_notes(&mut chord, &Selection::default(), 6);
+        assert_eq!((chord[0].start, chord[1].start, chord[2].start), (0, 6, 12));
+
+        let mut chord2 = vec![n(60, 0, 72), n(64, 0, 72), n(67, 0, 72)];
+        arpeggiate_notes(&mut chord2, &Selection::default(), 24);
+        assert_eq!(chord2.len(), 3);
+        assert_eq!((chord2[0].key, chord2[1].key, chord2[2].key), (60, 64, 67));
+        assert_eq!((chord2[0].start, chord2[1].start, chord2[2].start), (0, 24, 48));
+
+        // Scales
+        assert!(Scale::Minor.contains(9, 69)); // A in A minor
+        assert!(!Scale::Minor.contains(9, 70)); // A# not in A minor
+        assert!(Scale::Minor.contains(9, Scale::Minor.snap_key(9, 70, 24, 107)));
+    }
+
+    #[test]
+    fn slice_clips_preserves_pattern_offset() {
+        let pats = vec![Pattern::new(0, 1)];
+        let mut clips = vec![Clip { track: 0, pattern: 0, start: 0, len: BAR_TICKS, offset: 0, muted: false }];
+        assert_eq!(slice_clips(&mut clips, &pats, BAR_TICKS / 2, Some((0, 0))), 1);
+        assert_eq!(clips.len(), 2);
+        assert_eq!((clips[0].len, clips[1].start, clips[1].len, clips[1].offset), (BAR_TICKS / 2, BAR_TICKS / 2, BAR_TICKS / 2, BAR_TICKS / 2));
+    }
+
+    /// Three channels of 8 steps; channel `c` has velocity `c + 1` on steps 0..=c.
+    fn rack() -> Vec<ChannelPattern> {
+        (0..3)
+            .map(|c| {
+                let mut steps = vec![0.0; 8];
+                for s in steps.iter_mut().take(c + 1) {
+                    *s = (c + 1) as f32 * 0.1;
+                }
+                ChannelPattern { steps, notes: Vec::new() }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn step_rect_is_inclusive_orders_corners_and_clips_to_the_pattern() {
+        let r = StepRect::between((2, 5), (0, 3));
+        assert_eq!(r, StepRect { ch0: 0, ch1: 2, s0: 3, s1: 5 });
+        assert_eq!(r.origin(), (0, 3));
+        assert!(r.contains(2, 5) && r.contains(0, 3) && !r.contains(0, 6) && !r.contains(3, 4));
+        assert_eq!(r.clipped(2, 8), Some(StepRect { ch0: 0, ch1: 1, s0: 3, s1: 5 }));
+        assert_eq!(r.clipped(3, 4), Some(StepRect { ch0: 0, ch1: 2, s0: 3, s1: 3 }));
+        assert_eq!(r.clipped(0, 8), None);
+        assert_eq!(StepRect::between((0, 9), (0, 9)).clipped(3, 8), None);
+        assert_eq!(StepRect::all(3, 8), Some(StepRect { ch0: 0, ch1: 2, s0: 0, s1: 7 }));
+        assert_eq!(StepRect::all(0, 8), None);
+    }
+
+    #[test]
+    fn copy_takes_the_rectangle_including_off_steps() {
+        let data = rack();
+        let clip = copy_steps(&data, StepRect { ch0: 0, ch1: 1, s0: 1, s1: 2 }, 8);
+        assert_eq!(clip.rows, vec![vec![0.0, 0.0], vec![0.2, 0.0]]);
+        assert_eq!(clip.size(), (2, 2));
+        assert!(!clip.is_empty());
+        // a rectangle past the end copies only the cells inside
+        let edge = copy_steps(&data, StepRect { ch0: 2, ch1: 9, s0: 6, s1: 9 }, 8);
+        assert_eq!(edge.size(), (1, 2));
+        assert!(copy_steps(&data, StepRect { ch0: 3, ch1: 4, s0: 0, s1: 1 }, 8).is_empty());
+    }
+
+    #[test]
+    fn paste_lands_at_the_origin_and_drops_what_falls_outside() {
+        let mut data = rack();
+        let clip = copy_steps(&data, StepRect { ch0: 0, ch1: 2, s0: 0, s1: 1 }, 8);
+        // a copy of 3 channels x 2 steps pasted at (1, 6): channels 1..=2 and steps 6..=7 fit
+        let written = paste_steps(&mut data, &clip, (1, 6), 8);
+        assert_eq!(written, Some(StepRect { ch0: 1, ch1: 2, s0: 6, s1: 7 }));
+        assert_eq!(data[1].steps[6], clip.rows[0][0]);
+        assert_eq!(data[2].steps[7], clip.rows[1][1]);
+        assert_eq!(data[0].steps[6], 0.0, "row above the origin untouched");
+        assert_eq!(data[1].steps[5], 0.0, "step before the origin untouched");
+        // a paste that starts beyond the last channel or step writes nothing
+        assert_eq!(paste_steps(&mut data, &clip, (3, 0), 8), None);
+        assert_eq!(paste_steps(&mut data, &clip, (0, 8), 8), None);
+        assert_eq!(paste_steps(&mut data, &StepClip::default(), (0, 0), 8), None);
+    }
+
+    #[test]
+    fn paste_overwrites_with_off_steps_and_round_trips_a_copy() {
+        let mut data = rack();
+        let clip = copy_steps(&data, StepRect { ch0: 0, ch1: 0, s0: 0, s1: 3 }, 8);
+        assert_eq!(clip.rows, vec![vec![0.1, 0.0, 0.0, 0.0]]);
+        // pasting the copy onto its own cell and onto a filled cell clears the off steps
+        paste_steps(&mut data, &clip, (2, 0), 8);
+        assert_eq!(data[2].steps, vec![0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(copy_steps(&data, StepRect { ch0: 2, ch1: 2, s0: 0, s1: 3 }, 8), clip);
+    }
+
+    #[test]
+    fn clear_turns_off_only_the_rectangle_inside_the_pattern() {
+        let mut data = rack();
+        clear_steps(&mut data, StepRect { ch0: 1, ch1: 9, s0: 0, s1: 0 }, 8);
+        assert_eq!(data[0].steps[0], 0.1);
+        assert_eq!(data[1].steps[0], 0.0);
+        assert_eq!(data[2].steps[0], 0.0);
+        assert_ne!(data[2].steps[1], 0.0, "a step outside the rectangle is kept");
+        clear_steps(&mut data, StepRect { ch0: 0, ch1: 2, s0: 0, s1: 7 }, 8);
+        assert!(data.iter().all(|d| d.steps.iter().all(|&v| v == 0.0)));
+    }
+
+    #[test]
+    fn paste_never_grows_a_pattern() {
+        // a 16-step copy pasted into an 8-step pattern never grows it
+        let mut data = rack();
+        let long = StepClip { rows: vec![vec![0.5; 16]] };
+        let written = paste_steps(&mut data, &long, (0, 4), 8);
+        assert_eq!(written, Some(StepRect { ch0: 0, ch1: 0, s0: 4, s1: 7 }));
+        assert_eq!(data[0].steps.len(), 8);
+        assert_eq!(copy_steps(&data, StepRect { ch0: 0, ch1: 0, s0: 4, s1: 7 }, 8).rows, vec![vec![0.5; 4]]);
     }
 }

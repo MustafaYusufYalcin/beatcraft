@@ -1,6 +1,6 @@
 //! Built-in instruments and insert effects (our own simple designs).
 
-use crate::model::{InstKind, SynthParams};
+use crate::model::{Compressor, FilterMode, FxKind, Insert, InstKind, SynthParams, FX_SLOTS};
 use std::f32::consts::TAU;
 
 pub struct Rng(u32);
@@ -37,12 +37,160 @@ impl Svf {
     }
     #[inline]
     pub fn hp(&mut self, x: f32, cutoff_hz: f32, sr: f32) -> f32 {
+        self.hp_reso(x, cutoff_hz, 0.0, sr)
+    }
+    #[inline]
+    pub fn hp_reso(&mut self, x: f32, cutoff_hz: f32, reso: f32, sr: f32) -> f32 {
         let f = (2.0 * (std::f32::consts::PI * cutoff_hz.min(sr * 0.22) / sr).sin()).min(1.2);
+        let q = 1.0 - reso.clamp(0.0, 0.92);
         self.low += f * self.band;
-        let high = x - self.low - self.band;
+        let high = x - self.low - q * self.band;
         self.band += f * high;
         high
     }
+    #[inline]
+    pub fn bp(&mut self, x: f32, cutoff_hz: f32, reso: f32, sr: f32) -> f32 {
+        let f = (2.0 * (std::f32::consts::PI * cutoff_hz.min(sr * 0.22) / sr).sin()).min(1.2);
+        let q = 1.0 - reso.clamp(0.0, 0.92);
+        self.low += f * self.band;
+        let high = x - self.low - q * self.band;
+        self.band += f * high;
+        self.band
+    }
+}
+
+/// Direct Form II Transposed biquad filter (Robert Bristow-Johnson Audio EQ Cookbook formulas).
+#[derive(Clone, Copy, Debug)]
+pub struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Default for Biquad {
+    fn default() -> Self {
+        Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 }
+    }
+}
+
+impl Biquad {
+    pub fn low_shelf(f0: f32, db: f32, sr: f32) -> Self {
+        let mut q = Self::default();
+        q.set_low_shelf(f0, db, sr);
+        q
+    }
+    pub fn peaking(f0: f32, db: f32, q_val: f32, sr: f32) -> Self {
+        let mut q = Self::default();
+        q.set_peaking(f0, db, q_val, sr);
+        q
+    }
+    pub fn high_shelf(f0: f32, db: f32, sr: f32) -> Self {
+        let mut q = Self::default();
+        q.set_high_shelf(f0, db, sr);
+        q
+    }
+
+    pub fn set_low_shelf(&mut self, f0: f32, db: f32, sr: f32) {
+        if db.abs() < 0.01 {
+            (self.b0, self.b1, self.b2, self.a1, self.a2) = (1.0, 0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        let w0 = TAU * f0.clamp(20.0, sr * 0.45) / sr;
+        let (sin_w, cos_w) = w0.sin_cos();
+        let a = 10f32.powf(db.clamp(-12.0, 12.0) / 40.0);
+        let slope = 0.85f32;
+        let alpha = (sin_w * 0.5) * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt();
+        let tsa = 2.0 * a.sqrt() * alpha;
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w + tsa);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w - tsa);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w + tsa;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w - tsa;
+        self.set_norm(b0, b1, b2, a0, a1, a2);
+    }
+
+    pub fn set_peaking(&mut self, f0: f32, db: f32, q: f32, sr: f32) {
+        if db.abs() < 0.01 {
+            (self.b0, self.b1, self.b2, self.a1, self.a2) = (1.0, 0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        let w0 = TAU * f0.clamp(20.0, sr * 0.45) / sr;
+        let (sin_w, cos_w) = w0.sin_cos();
+        let a = 10f32.powf(db.clamp(-12.0, 12.0) / 40.0);
+        let alpha = sin_w / (2.0 * q.max(0.1));
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w;
+        let a2 = 1.0 - alpha / a;
+        self.set_norm(b0, b1, b2, a0, a1, a2);
+    }
+
+    pub fn set_high_shelf(&mut self, f0: f32, db: f32, sr: f32) {
+        if db.abs() < 0.01 {
+            (self.b0, self.b1, self.b2, self.a1, self.a2) = (1.0, 0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        let w0 = TAU * f0.clamp(20.0, sr * 0.45) / sr;
+        let (sin_w, cos_w) = w0.sin_cos();
+        let a = 10f32.powf(db.clamp(-12.0, 12.0) / 40.0);
+        let slope = 0.85f32;
+        let alpha = (sin_w * 0.5) * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt();
+        let tsa = 2.0 * a.sqrt() * alpha;
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w + tsa);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w - tsa);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w + tsa;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w - tsa;
+        self.set_norm(b0, b1, b2, a0, a1, a2);
+    }
+
+    #[inline]
+    fn set_norm(&mut self, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) {
+        let inv = 1.0 / a0;
+        self.b0 = b0 * inv;
+        self.b1 = b1 * inv;
+        self.b2 = b2 * inv;
+        self.a1 = a1 * inv;
+        self.a2 = a2 * inv;
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    /// Exact magnitude response in dB at `hz` Hz.
+    pub fn mag_db(&self, hz: f32, sr: f32) -> f32 {
+        let w = TAU * hz / sr;
+        let (s1, c1) = w.sin_cos();
+        let (s2, c2) = (2.0 * w).sin_cos();
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = -(self.b1 * s1 + self.b2 * s2);
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = -(self.a1 * s1 + self.a2 * s2);
+        let m2 = (nr * nr + ni * ni) / (dr * dr + di * di).max(1e-12);
+        10.0 * m2.max(1e-12).log10()
+    }
+}
+
+pub const EQ_LOW_HZ: f32 = 120.0;
+pub const EQ_MID_HZ: f32 = 1000.0;
+pub const EQ_HIGH_HZ: f32 = 5500.0;
+
+/// Combined 3-band EQ response in dB at `hz` Hz (shared between DSP and the Mixer EQ graph).
+pub fn eq3_response_db(lo_db: f32, mid_db: f32, hi_db: f32, hz: f32, sr: f32) -> f32 {
+    Biquad::low_shelf(EQ_LOW_HZ, lo_db, sr).mag_db(hz, sr) + Biquad::peaking(EQ_MID_HZ, mid_db, 1.0, sr).mag_db(hz, sr) + Biquad::high_shelf(EQ_HIGH_HZ, hi_db, sr).mag_db(hz, sr)
 }
 
 pub fn midi_hz(key: f32) -> f32 {
@@ -204,6 +352,14 @@ impl Voice {
                         let saw = 2.0 * self.phases[0] - 1.0 - poly_blep(self.phases[0], hz * dt);
                         (self.phases[1] * TAU).sin() * 0.9 + saw * 0.35
                     }
+                    InstKind::Sub808 => {
+                        // Tuned 808 bass: brief pitch punch into deep sub with warm harmonic saturation
+                        let f = hz * 0.5 * (1.0 + (1.2 + tone * 1.4) * (-t * 42.0).exp());
+                        self.phases[0] = (self.phases[0] + f * dt) % 1.0;
+                        let s = (self.phases[0] * TAU).sin();
+                        let drive = 1.0 + tone * 2.2;
+                        (s * drive).tanh() * 0.95
+                    }
                     InstKind::Lead | InstKind::Pad => {
                         let det = if self.kind == InstKind::Pad { 0.006 } else { 0.004 } * (0.5 + tone);
                         let mut s = 0.0;
@@ -221,6 +377,14 @@ impl Voice {
                         let saw = 2.0 * ph - 1.0 - poly_blep(ph, hz * dt);
                         sq * 0.4 + saw * 0.4
                     }
+                    InstKind::Bell => {
+                        // Glassy inharmonic FM bell (carrier + 3.5x modulator)
+                        self.phases[1] = (self.phases[1] + hz * 3.5 * dt) % 1.0;
+                        let idx = (2.4 + tone * 2.5) * (-t * 4.5).exp();
+                        let m = (self.phases[1] * TAU).sin() * idx;
+                        self.phases[0] = (self.phases[0] + hz * dt) % 1.0;
+                        ((self.phases[0] * TAU) + m).sin() * 0.78
+                    }
                     _ => {
                         // E-keys: two-operator FM
                         self.phases[1] = (self.phases[1] + hz * 2.0 * dt) % 1.0;
@@ -237,7 +401,8 @@ impl Voice {
                     _ => 1.0,
                 };
                 let cut = (60.0 * 2f32.powf(p.cutoff * 8.5)) * sweep;
-                self.filt.lp(raw, cut, p.reso, sr) * env
+                let ramp = (t / 0.0015).min(1.0);
+                self.filt.lp(raw, cut, p.reso, sr) * env * ramp
             }
         };
         self.t += dt;
@@ -245,10 +410,24 @@ impl Voice {
     }
 }
 
-/// Insert effects: low-pass, feedback delay, small reverb.
+/// Insert effects: 3-band biquad EQ, multimode filter, soft clipper, stereo chorus,
+/// tempo-synced ping-pong delay, room reverb, compressor and soft limiter — run in slot order
+/// with per-slot enable and mix.
 pub struct InsertFx {
     lp_l: Svf,
     lp_r: Svf,
+    eq_lo_l: Biquad,
+    eq_lo_r: Biquad,
+    eq_mid_l: Biquad,
+    eq_mid_r: Biquad,
+    eq_hi_l: Biquad,
+    eq_hi_r: Biquad,
+    eq_cached: [f32; 3],
+    chorus_l: Vec<f32>,
+    chorus_r: Vec<f32>,
+    cpos: usize,
+    cphase: f32,
+    comp_env: f32, // the compressor's level envelope: the stereo peak, rising at the attack rate and falling at the release rate
     delay_l: Vec<f32>,
     delay_r: Vec<f32>,
     dpos: usize,
@@ -256,14 +435,42 @@ pub struct InsertFx {
     allp: Vec<(Vec<f32>, usize)>,
 }
 
+/// The insert values that automation can move during playback. The engine passes these instead of a
+/// copy of the insert, so the audio thread never clones one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveKnobs {
+    pub lowpass: f32,
+    pub delay: f32,
+    pub reverb: f32,
+}
+
+impl LiveKnobs {
+    pub fn of(ins: &Insert) -> Self {
+        Self { lowpass: ins.lowpass, delay: ins.delay, reverb: ins.reverb }
+    }
+}
+
 impl InsertFx {
     pub fn new(sr: f32) -> Self {
-        let max_delay = (sr * 2.0) as usize;
+        let max_delay = (sr * 3.0) as usize;
+        let max_chorus = ((sr * 0.05) as usize).max(64);
         let comb_ms = [29.7f32, 37.1, 41.1, 43.7, 31.3, 39.9];
         let ap_ms = [5.0f32, 1.7];
         Self {
             lp_l: Svf::default(),
             lp_r: Svf::default(),
+            eq_lo_l: Biquad::default(),
+            eq_lo_r: Biquad::default(),
+            eq_mid_l: Biquad::default(),
+            eq_mid_r: Biquad::default(),
+            eq_hi_l: Biquad::default(),
+            eq_hi_r: Biquad::default(),
+            eq_cached: [0.0; 3],
+            chorus_l: vec![0.0; max_chorus],
+            chorus_r: vec![0.0; max_chorus],
+            cpos: 0,
+            cphase: 0.0,
+            comp_env: 0.0,
             delay_l: vec![0.0; max_delay],
             delay_r: vec![0.0; max_delay],
             dpos: 0,
@@ -272,60 +479,226 @@ impl InsertFx {
         }
     }
 
-    /// Process in place. `delay_samples` is a dotted 1/8 at the current tempo.
-    #[allow(clippy::too_many_arguments)]
-    pub fn process(&mut self, l: &mut [f32], r: &mut [f32], lowpass: f32, delay: f32, reverb: f32, delay_samples: usize, sr: f32) {
-        let use_lp = lowpass < 0.999;
-        let cut = 60.0 * 2f32.powf(lowpass * 8.5);
-        let ds = delay_samples.clamp(1, self.delay_l.len() - 1);
-        for i in 0..l.len() {
-            let mut a = l[i];
-            let mut b = r[i];
-            if use_lp {
-                a = self.lp_l.lp(a, cut, 0.1, sr);
-                b = self.lp_r.lp(b, cut, 0.1, sr);
+    /// Process all enabled effect slots on `ins` in slot order (0..FX_SLOTS).
+    /// `beat_samples` is the length of one quarter note in samples.
+    pub fn process_insert(&mut self, l: &mut [f32], r: &mut [f32], ins: &Insert, live: LiveKnobs, beat_samples: f32, sr: f32) {
+        let mut seen = [false; 8];
+        for s in 0..FX_SLOTS.min(ins.slots.len()) {
+            let Some(kind) = ins.slots[s] else { continue };
+            if !ins.slot_enabled.get(s).copied().unwrap_or(true) {
+                continue;
             }
-            if delay > 0.001 {
-                let n = self.delay_l.len();
-                let rp = (self.dpos + n - ds) % n;
-                let dl = self.delay_l[rp];
-                let dr = self.delay_r[rp];
-                // ping-pong
-                self.delay_l[self.dpos] = a + dr * 0.45;
-                self.delay_r[self.dpos] = b + dl * 0.45;
-                self.dpos = (self.dpos + 1) % n;
-                a += dl * delay;
-                b += dr * delay;
+            let mix = ins.slot_mix.get(s).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            if mix <= 0.0001 {
+                continue;
             }
-            if reverb > 0.001 {
-                let input = (a + b) * 0.5 * 0.3;
-                let mut acc_l = 0.0;
-                let mut acc_r = 0.0;
-                for (k, (buf, pos, store)) in self.combs.iter_mut().enumerate() {
-                    let y = buf[*pos];
-                    *store = y * 0.7 + *store * 0.3;
-                    buf[*pos] = input + *store * 0.82;
-                    *pos = (*pos + 1) % buf.len();
-                    if k % 2 == 0 {
-                        acc_l += y;
-                    } else {
-                        acc_r += y;
+            let kidx = match kind {
+                FxKind::Eq => 0,
+                FxKind::Filter => 1,
+                FxKind::Drive => 2,
+                FxKind::Chorus => 3,
+                FxKind::Delay => 4,
+                FxKind::Reverb => 5,
+                FxKind::Compressor => 6,
+                FxKind::Limiter => 7,
+            };
+            // Each effect holds one filter/delay state per insert, so run each kind once in its first enabled slot.
+            if seen[kidx] {
+                continue;
+            }
+            seen[kidx] = true;
+            match kind {
+                FxKind::Eq => self.apply_eq(l, r, [ins.eq_low, ins.eq_mid, ins.eq_high], mix, sr),
+                FxKind::Filter => self.apply_filter(l, r, live.lowpass, ins.filter_mode, ins.filter_reso, mix, sr),
+                FxKind::Drive => self.apply_drive(l, r, ins.drive, mix),
+                FxKind::Chorus => self.apply_chorus(l, r, ins.chorus * mix, sr),
+                FxKind::Delay => {
+                    let ds = (beat_samples * ins.delay_sync.beats()).round() as usize;
+                    self.apply_delay(l, r, live.delay * mix, ds, ins.delay_feedback);
+                }
+                FxKind::Reverb => self.apply_reverb(l, r, live.reverb * mix),
+                FxKind::Compressor => self.apply_compressor(l, r, ins.compressor.unwrap_or_default(), mix, sr),
+                FxKind::Limiter => {
+                    for i in 0..l.len() {
+                        l[i] = l[i] * (1.0 - mix) + l[i].tanh() * mix;
+                        r[i] = r[i] * (1.0 - mix) + r[i].tanh() * mix;
                     }
                 }
-                let mut y = (acc_l + acc_r) * 0.5;
-                for (buf, pos) in self.allp.iter_mut() {
-                    let bv = buf[*pos];
-                    let o = -y + bv;
-                    buf[*pos] = y + bv * 0.5;
-                    *pos = (*pos + 1) % buf.len();
-                    y = o;
-                }
-                a += (y * 0.6 + acc_l * 0.2) * reverb;
-                b += (y * 0.6 + acc_r * 0.2) * reverb;
             }
-            l[i] = a;
-            r[i] = b;
         }
+    }
+
+    fn apply_eq(&mut self, l: &mut [f32], r: &mut [f32], gains_db: [f32; 3], mix: f32, sr: f32) {
+        let [lo_db, mid_db, hi_db] = gains_db;
+        if lo_db.abs() < 0.05 && mid_db.abs() < 0.05 && hi_db.abs() < 0.05 {
+            return;
+        }
+        if (self.eq_cached[0] - lo_db).abs() > 1e-4 {
+            self.eq_lo_l.set_low_shelf(EQ_LOW_HZ, lo_db, sr);
+            self.eq_lo_r.set_low_shelf(EQ_LOW_HZ, lo_db, sr);
+            self.eq_cached[0] = lo_db;
+        }
+        if (self.eq_cached[1] - mid_db).abs() > 1e-4 {
+            self.eq_mid_l.set_peaking(EQ_MID_HZ, mid_db, 1.0, sr);
+            self.eq_mid_r.set_peaking(EQ_MID_HZ, mid_db, 1.0, sr);
+            self.eq_cached[1] = mid_db;
+        }
+        if (self.eq_cached[2] - hi_db).abs() > 1e-4 {
+            self.eq_hi_l.set_high_shelf(EQ_HIGH_HZ, hi_db, sr);
+            self.eq_hi_r.set_high_shelf(EQ_HIGH_HZ, hi_db, sr);
+            self.eq_cached[2] = hi_db;
+        }
+        for i in 0..l.len() {
+            let dry_l = l[i];
+            let dry_r = r[i];
+            let wl = self.eq_hi_l.process(self.eq_mid_l.process(self.eq_lo_l.process(dry_l)));
+            let wr = self.eq_hi_r.process(self.eq_mid_r.process(self.eq_lo_r.process(dry_r)));
+            l[i] = dry_l * (1.0 - mix) + wl * mix;
+            r[i] = dry_r * (1.0 - mix) + wr * mix;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_filter(&mut self, l: &mut [f32], r: &mut [f32], cutoff: f32, mode: FilterMode, reso: f32, mix: f32, sr: f32) {
+        if mode == FilterMode::LowPass && cutoff >= 0.999 {
+            return;
+        }
+        let cut = 60.0 * 2f32.powf(cutoff.clamp(0.0, 1.0) * 8.5);
+        for i in 0..l.len() {
+            let (wl, wr) = match mode {
+                FilterMode::LowPass => (self.lp_l.lp(l[i], cut, reso, sr), self.lp_r.lp(r[i], cut, reso, sr)),
+                FilterMode::HighPass => (self.lp_l.hp_reso(l[i], cut, reso, sr), self.lp_r.hp_reso(r[i], cut, reso, sr)),
+                FilterMode::BandPass => (self.lp_l.bp(l[i], cut, reso, sr), self.lp_r.bp(r[i], cut, reso, sr)),
+            };
+            l[i] = l[i] * (1.0 - mix) + wl * mix;
+            r[i] = r[i] * (1.0 - mix) + wr * mix;
+        }
+    }
+
+    fn apply_drive(&self, l: &mut [f32], r: &mut [f32], drive: f32, mix: f32) {
+        if drive <= 0.001 {
+            return;
+        }
+        let pre = 1.0 + drive.clamp(0.0, 1.0) * 7.0;
+        let comp = 1.0 / (1.0 + drive.clamp(0.0, 1.0) * 1.4);
+        for i in 0..l.len() {
+            let wl = (l[i] * pre).tanh() * comp;
+            let wr = (r[i] * pre).tanh() * comp;
+            l[i] = l[i] * (1.0 - mix) + wl * mix;
+            r[i] = r[i] * (1.0 - mix) + wr * mix;
+        }
+    }
+
+    fn apply_chorus(&mut self, l: &mut [f32], r: &mut [f32], amount: f32, sr: f32) {
+        if amount <= 0.001 {
+            return;
+        }
+        let n = self.chorus_l.len();
+        let base = sr * 0.014;
+        let depth = sr * 0.005;
+        let inc = 0.75 / sr;
+        for i in 0..l.len() {
+            let a = l[i];
+            let b = r[i];
+            self.chorus_l[self.cpos] = a;
+            self.chorus_r[self.cpos] = b;
+            let dl = (base + depth * (self.cphase * TAU).sin()).clamp(1.0, (n - 2) as f32);
+            let dr = (base + depth * ((self.cphase + 0.25) * TAU).sin()).clamp(1.0, (n - 2) as f32);
+            let read = |buf: &[f32], pos: usize, d: f32| {
+                let d0 = d.floor() as usize;
+                let frac = d - d0 as f32;
+                let i0 = (pos + n - d0) % n;
+                let i1 = (pos + n - d0 - 1) % n;
+                buf[i0] * (1.0 - frac) + buf[i1] * frac
+            };
+            let wl = read(&self.chorus_l, self.cpos, dl);
+            let wr = read(&self.chorus_r, self.cpos, dr);
+            self.cpos = (self.cpos + 1) % n;
+            self.cphase = (self.cphase + inc) % 1.0;
+            l[i] = a * (1.0 - amount * 0.35) + wl * (amount * 0.65);
+            r[i] = b * (1.0 - amount * 0.35) + wr * (amount * 0.65);
+        }
+    }
+
+    fn apply_delay(&mut self, l: &mut [f32], r: &mut [f32], delay: f32, delay_samples: usize, feedback: f32) {
+        if delay <= 0.001 {
+            return;
+        }
+        let fb = feedback.clamp(0.0, 0.88);
+        let n = self.delay_l.len();
+        let ds = delay_samples.clamp(1, n - 1);
+        for i in 0..l.len() {
+            let rp = (self.dpos + n - ds) % n;
+            let dl = self.delay_l[rp];
+            let dr = self.delay_r[rp];
+            self.delay_l[self.dpos] = l[i] + dr * fb;
+            self.delay_r[self.dpos] = r[i] + dl * fb;
+            self.dpos = (self.dpos + 1) % n;
+            l[i] += dl * delay;
+            r[i] += dr * delay;
+        }
+    }
+
+    fn apply_reverb(&mut self, l: &mut [f32], r: &mut [f32], reverb: f32) {
+        if reverb <= 0.001 {
+            return;
+        }
+        for i in 0..l.len() {
+            let input = (l[i] + r[i]) * 0.5 * 0.3;
+            let mut acc_l = 0.0;
+            let mut acc_r = 0.0;
+            for (k, (buf, pos, store)) in self.combs.iter_mut().enumerate() {
+                let y = buf[*pos];
+                *store = y * 0.7 + *store * 0.3;
+                buf[*pos] = input + *store * 0.82;
+                *pos = (*pos + 1) % buf.len();
+                if k % 2 == 0 {
+                    acc_l += y;
+                } else {
+                    acc_r += y;
+                }
+            }
+            let mut y = (acc_l + acc_r) * 0.5;
+            for (buf, pos) in self.allp.iter_mut() {
+                let bv = buf[*pos];
+                let o = -y + bv;
+                buf[*pos] = y + bv * 0.5;
+                *pos = (*pos + 1) % buf.len();
+                y = o;
+            }
+            l[i] += (y * 0.6 + acc_l * 0.2) * reverb;
+            r[i] += (y * 0.6 + acc_r * 0.2) * reverb;
+        }
+    }
+
+    /// Feed-forward compressor: a stereo-linked peak detector, an attack/release envelope follower on
+    /// that peak, and a hard-knee gain computer in dB on the envelope. `mix` blends the compressed signal
+    /// with the dry one.
+    fn apply_compressor(&mut self, l: &mut [f32], r: &mut [f32], c: Compressor, mix: f32, sr: f32) {
+        let att = 1.0 - (-1.0 / (c.attack_ms.max(0.01) * 0.001 * sr)).exp();
+        let rel = 1.0 - (-1.0 / (c.release_ms.max(0.01) * 0.001 * sr)).exp();
+        // Above the threshold, each dB of overshoot leaves 1/ratio dB at the output.
+        let reduce_share = 1.0 - 1.0 / c.ratio.max(1.0);
+        for i in 0..l.len() {
+            let peak = l[i].abs().max(r[i].abs());
+            // the envelope follows a rising peak at the attack rate and a falling one at the release rate
+            let coeff = if peak > self.comp_env { att } else { rel };
+            self.comp_env += coeff * (peak - self.comp_env);
+            let over_db = (20.0 * self.comp_env.max(1e-6).log10() - c.threshold_db).max(0.0);
+            let reduction_db = over_db * reduce_share;
+            let gain = 10f32.powf((c.makeup_db - reduction_db) / 20.0);
+            l[i] = l[i] * (1.0 - mix) + l[i] * gain * mix;
+            r[i] = r[i] * (1.0 - mix) + r[i] * gain * mix;
+        }
+    }
+
+    /// Process low-pass, delay and reverb in place. `delay_samples` is a dotted 1/8 at the current tempo.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32], lowpass: f32, delay: f32, reverb: f32, delay_samples: usize, sr: f32) {
+        self.apply_filter(l, r, lowpass, FilterMode::LowPass, 0.1, 1.0, sr);
+        self.apply_delay(l, r, delay, delay_samples, 0.45);
+        self.apply_reverb(l, r, reverb);
     }
 }
 
@@ -405,5 +778,126 @@ mod tests {
         InsertFx::new(SR).process(&mut l, &mut r, 1.0, 0.0, 0.5, 1000, SR);
         assert!(l.iter().all(|v| v.is_finite()));
         assert!(l[1500..].iter().any(|v| v.abs() > 1e-6));
+    }
+
+    #[test]
+    fn new_effects_process_cleanly_and_respect_slot_bypass_and_mix() {
+        let mut ins = Insert::new(1);
+        ins.slots[0] = Some(FxKind::Eq);
+        ins.slots[1] = Some(FxKind::Drive);
+        ins.slots[2] = Some(FxKind::Chorus);
+        ins.slots[3] = Some(FxKind::Compressor);
+        ins.slots[4] = Some(FxKind::Limiter);
+        ins.eq_low = 6.0;
+        ins.eq_high = -6.0;
+        ins.drive = 0.7;
+        ins.chorus = 0.5;
+        ins.compressor = Some(Compressor { threshold_db: -24.0, ratio: 6.0, ..Compressor::default() });
+        let mut l: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.08).sin() * 0.9).collect();
+        let mut r = l.clone();
+        let dry = l.clone();
+        InsertFx::new(SR).process_insert(&mut l, &mut r, &ins, LiveKnobs::of(&ins), 1333.33, SR);
+        assert!(l.iter().all(|v| v.is_finite()) && r.iter().all(|v| v.is_finite()));
+        assert!(l != dry, "active slots should process signal");
+        assert!(l != r, "stereo chorus should widen L/R");
+
+        // Bypass all slots -> output matches input
+        ins.slot_enabled.fill(false);
+        let mut l2 = dry.clone();
+        let mut r2 = dry.clone();
+        InsertFx::new(SR).process_insert(&mut l2, &mut r2, &ins, LiveKnobs::of(&ins), 1333.33, SR);
+        assert_eq!(l2, dry);
+        assert_eq!(r2, dry);
+    }
+
+    #[test]
+    fn biquad_eq_response_is_flat_at_zero_and_boosts_intended_bands() {
+        assert!(eq3_response_db(0.0, 0.0, 0.0, 100.0, SR).abs() < 1e-4);
+        assert!(eq3_response_db(0.0, 0.0, 0.0, 1000.0, SR).abs() < 1e-4);
+        assert!(eq3_response_db(0.0, 0.0, 0.0, 8000.0, SR).abs() < 1e-4);
+        // Low shelf +6 dB boosts 40 Hz by ~6 dB and barely touches 4 kHz
+        let lo = eq3_response_db(6.0, 0.0, 0.0, 40.0, SR);
+        let hi_leak = eq3_response_db(6.0, 0.0, 0.0, 4000.0, SR);
+        assert!((lo - 6.0).abs() < 0.8, "low shelf at 40 Hz: {lo} dB");
+        assert!(hi_leak.abs() < 0.5, "low shelf leak at 4 kHz: {hi_leak} dB");
+        // Peaking +6 dB peaks right at EQ_MID_HZ
+        let mid = eq3_response_db(0.0, 6.0, 0.0, EQ_MID_HZ, SR);
+        assert!((mid - 6.0).abs() < 0.1, "peaking at 1 kHz: {mid} dB");
+    }
+
+    /// Run the compressor over a constant level and return the last output sample.
+    fn comp_settle(c: Compressor, level: f32, n: usize) -> f32 {
+        let mut fx = InsertFx::new(SR);
+        let mut l = vec![level; n];
+        let mut r = vec![level; n];
+        fx.apply_compressor(&mut l, &mut r, c, 1.0, SR);
+        *l.last().unwrap()
+    }
+
+    #[test]
+    fn compressor_reduces_gain_above_threshold_by_the_ratio() {
+        let c = Compressor { threshold_db: -18.0, ratio: 4.0, attack_ms: 1.0, release_ms: 50.0, makeup_db: 0.0 };
+        let level = 0.5f32; // about -6 dBFS, 12 dB over the threshold
+        let out = comp_settle(c, level, (SR * 0.5) as usize);
+        // Above the threshold 12 dB of overshoot at 4:1 leaves 3 dB, so 9 dB is taken off.
+        let reduction_db = (20.0 * level.log10() - c.threshold_db) * (1.0 - 1.0 / c.ratio);
+        let want = level * 10f32.powf(-reduction_db / 20.0);
+        assert!((reduction_db - 9.0).abs() < 0.1, "reduction {reduction_db} dB");
+        assert!((out - want).abs() < 1e-3, "out {out}, want {want}");
+    }
+
+    #[test]
+    fn compressor_leaves_signal_below_threshold_alone() {
+        let level = 0.05f32; // about -26 dBFS, below the -18 dB default threshold
+        let mut fx = InsertFx::new(SR);
+        let mut l = vec![level; 4096];
+        let mut r = l.clone();
+        fx.apply_compressor(&mut l, &mut r, Compressor::default(), 1.0, SR);
+        assert!(l.iter().chain(r.iter()).all(|v| (v - level).abs() < 1e-6), "no gain change below the threshold");
+    }
+
+    #[test]
+    fn compressor_makeup_gain_applies_below_threshold() {
+        let c = Compressor { makeup_db: 6.0, ..Compressor::default() };
+        let out = comp_settle(c, 0.05, 4096);
+        assert!((out - 0.05 * 10f32.powf(6.0 / 20.0)).abs() < 1e-4, "out {out}");
+    }
+
+    #[test]
+    fn compressor_ratio_one_is_transparent_and_mix_zero_is_dry() {
+        let out = comp_settle(Compressor { ratio: 1.0, ..Compressor::default() }, 0.5, 4096);
+        assert!((out - 0.5).abs() < 1e-5, "ratio 1 must not reduce: {out}");
+        let mut fx = InsertFx::new(SR);
+        let mut l = vec![0.5f32; 4096];
+        let mut r = l.clone();
+        fx.apply_compressor(&mut l, &mut r, Compressor::default(), 0.0, SR);
+        assert!(l.iter().all(|v| *v == 0.5), "mix 0 keeps the dry signal");
+    }
+
+    #[test]
+    fn compressor_gain_is_steady_on_a_steady_tone() {
+        // A 1 kHz tone at 0.8 peak: the gain must not ripple at the signal rate, and the reduction settles on
+        // the 4:1 law (12.05 dB at this level). The attack is short enough to catch each peak: a slow attack
+        // spanning several cycles averages the tone and settles lower, which is what attack time means.
+        let c = Compressor { threshold_db: -18.0, ratio: 4.0, attack_ms: 0.1, release_ms: 50.0, makeup_db: 0.0 };
+        let n = (SR * 0.4) as usize;
+        let input: Vec<f32> = (0..n).map(|i| 0.8 * (std::f32::consts::TAU * 1000.0 * i as f32 / SR).sin()).collect();
+        let mut fx = InsertFx::new(SR);
+        let mut l = input.clone();
+        let mut r = input.clone();
+        fx.apply_compressor(&mut l, &mut r, c, 1.0, SR);
+        let reductions: Vec<f32> = (n - 4410..n).filter(|&i| input[i].abs() > 0.01).map(|i| -20.0 * (l[i] / input[i]).log10()).collect();
+        let lo = reductions.iter().cloned().fold(f32::MAX, f32::min);
+        let hi = reductions.iter().cloned().fold(f32::MIN, f32::max);
+        let mean = reductions.iter().sum::<f32>() / reductions.len() as f32;
+        assert!(hi - lo < 0.5, "gain ripples by {} dB on a steady tone", hi - lo);
+        assert!((mean - 12.05).abs() < 0.5, "settled reduction {mean} dB, expected about 12.05");
+    }
+
+    #[test]
+    fn compressor_attack_sets_how_fast_reduction_arrives() {
+        let fast = comp_settle(Compressor { attack_ms: 1.0, ..Compressor::default() }, 0.5, 441); // 10 ms in
+        let slow = comp_settle(Compressor { attack_ms: 100.0, ..Compressor::default() }, 0.5, 441);
+        assert!(fast < slow, "fast attack {fast} should be quieter than slow attack {slow} after 10 ms");
     }
 }

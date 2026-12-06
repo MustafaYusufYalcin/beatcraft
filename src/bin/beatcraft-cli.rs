@@ -188,7 +188,8 @@ fn tools() -> Value {
         {"name": "inspect_project", "description": "Summary of the open project: tempo, channels, patterns, clips.", "inputSchema": obj(json!({}), &[])},
         {"name": "open_project", "description": "Open (or create) a project file; later changes are saved to it.", "inputSchema": obj(json!({"path": {"type": "string"}}), &["path"])},
         {"name": "save_project", "description": "Save the open project, optionally to a new path.", "inputSchema": obj(json!({"path": {"type": "string"}}), &[])},
-        {"name": "export_wav", "description": "Render the song to a WAV file.", "inputSchema": obj(json!({"path": {"type": "string"}}), &["path"])}
+        {"name": "export_wav", "description": "Render the song to a WAV file: the whole song, a range of bars (from_bar, to_bar; to_bar exclusive) or the loop range (use_loop). 44100 or 48000 Hz, 16 or 24-bit.",
+         "inputSchema": obj(json!({"path": {"type": "string"}, "from_bar": {"type": "integer"}, "to_bar": {"type": "integer"}, "use_loop": {"type": "boolean"}, "sample_rate": {"type": "integer", "enum": [44100, 48000]}, "bits": {"type": "integer", "enum": [16, 24]}}), &["path"])}
     ])
 }
 

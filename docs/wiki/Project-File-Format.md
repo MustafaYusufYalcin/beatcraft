@@ -32,18 +32,24 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | `patterns` | array of Pattern | Up to 999 |
 | `clips` | array of Clip | The playlist |
 | `track_names` | array of string | Exactly 500 playlist track names |
+| `track_mutes`, `track_solos` | array of boolean | Playlist track mute and solo, 500 each. Optional: missing means all `false` |
+| `loop_range` | `[start, end]` or null | Song loop in ticks, start before end, both at most 384000. Optional: missing means no loop |
+| `automations` | array of AutomationLane | Automation lanes, played in song mode. Optional: missing means none |
 | `mixer` | array of Insert | Exactly 127: index 0 is Master, 1 to 125 inserts, 126 Current |
+| `metronome` | boolean | The metronome click on live playback (MET). Optional: missing means `false` |
+| `count_in_bars` | number | Count-in before live playback: 0, 1, 2 or 4 bars. Optional: missing means 0 |
 
 ### Channel
 
 | Field | Type | Meaning |
 |---|---|---|
 | `name` | string | Shown in the rack |
-| `kind` | string | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Lead`, `Pad`, `Pluck` or `Keys` |
+| `kind` | string | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Sub808`, `Lead`, `Pad`, `Pluck`, `Keys` or `Bell` |
 | `volume` | number | 0 to 1 |
 | `pan` | number | -1 (left) to 1 (right) |
 | `pitch` | number | Semitones, -24 to 24 |
 | `mute` | boolean | |
+| `solo` | boolean | Optional: missing means `false` |
 | `insert` | number | Mixer track the channel plays into, 0 to 125 |
 | `color` | `[r, g, b]` | Three numbers 0 to 255 |
 | `params` | SynthParams | Sound settings |
@@ -84,6 +90,7 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | `start` | number | Ticks from the start of the pattern |
 | `len` | number | Length in ticks |
 | `vel` | number | Velocity, 0.05 to 1 |
+| `muted` | boolean | Optional: missing means `false` |
 
 ### Clip
 
@@ -93,8 +100,12 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | `pattern` | number | Index into `patterns` |
 | `start` | number | Ticks from the start of the song |
 | `len` | number | Length in ticks. If longer than the pattern, the pattern repeats; if shorter, it is cut |
+| `offset` | number | Optional: ticks into the pattern where the clip starts playing. Missing means 0 |
+| `muted` | boolean | Optional: missing means `false` |
 
 ### Insert (a mixer track)
+
+Fields marked *optional* may be missing; the default is in brackets.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -104,9 +115,49 @@ are out of range are repaired on load (see [What is repaired on load](#what-is-r
 | `mute` | boolean | |
 | `solo` | boolean | |
 | `lowpass` | number | 0 to 1; 1 is open. Only used while a `Filter` is in a slot |
+| `filter_mode` | string | *optional* `LowPass`, `HighPass` or `BandPass` [`LowPass`] |
+| `filter_reso` | number | *optional* 0 to 0.9 [0.12] |
 | `delay` | number | Wet amount 0 to 1. Only used while a `Delay` is in a slot |
+| `delay_sync` | string | *optional* `Eighth`, `DottedEighth`, `Quarter` or `Half` [`DottedEighth`] |
+| `delay_feedback` | number | *optional* 0 to 0.88 [0.45] |
 | `reverb` | number | Wet amount 0 to 1. Only used while a `Reverb` is in a slot |
-| `slots` | array of 10 | Each is `null` or `"Filter"`, `"Delay"`, `"Reverb"` or `"Limiter"` |
+| `drive` | number | *optional* Soft clipper amount 0 to 1 [0.35] |
+| `chorus` | number | *optional* Stereo chorus amount 0 to 1 [0.35] |
+| `stereo_sep` | number | *optional* -1 (mono) to 1 (wide), 0 is normal [0] |
+| `eq_low`, `eq_mid`, `eq_high` | number | *optional* 3-band EQ gains in dB, -12 to 12 [0] |
+| `slots` | array of 10 | Each is `null` or one of `"Eq"`, `"Filter"`, `"Drive"`, `"Chorus"`, `"Delay"`, `"Reverb"`, `"Compressor"` or `"Limiter"` |
+| `slot_enabled` | array of 10 | *optional* A slot that is off is skipped [all `true`] |
+| `slot_mix` | array of 10 | *optional* Per-slot mix, 0 to 1 [all 1] |
+| `compressor` | Compressor | *optional* The compressor settings (see below). Written by BeatCraft; an old file's `comp` amount is turned into these on load |
+| `route_to` | number | *optional* OUT bus: 0 is Master, 1 to 125 another insert [0] |
+| `send_to` | number or null | *optional* Aux SEND bus, 1 to 125, or null [null] |
+| `send_amount` | number | *optional* Aux send level, 0 to 1 [0] |
+
+Routing (`route_to`, `send_to`) must not form a loop through OUT and SEND links. A project that
+has one is repaired on load (see below).
+
+### Compressor
+
+| Field | Type | Meaning |
+|---|---|---|
+| `threshold_db` | number | -60 to 0 dB [-18] |
+| `ratio` | number | 1 to 20; 1 does nothing [4] |
+| `attack_ms` | number | 0.1 to 200 ms [5] |
+| `release_ms` | number | 5 to 1000 ms [100] |
+| `makeup_db` | number | 0 to 24 dB [0] |
+
+The older single `comp` amount on an insert (0 to 1) is still read, once, by older files. BeatCraft
+never writes it.
+
+### AutomationLane
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | Shown in the automation list |
+| `target` | string or object | `"MasterVolume"`, or an object such as `{"MixerVolume": 3}`, `{"MixerCutoff": 3}`, `{"MixerDelay": 3}`, `{"MixerReverb": 3}` or `{"ChannelVolume": 0}`, where the number is the mixer track or channel index |
+| `color` | `[r, g, b]` | Three numbers 0 to 255 |
+| `points` | array of `{"tick", "value"}` | Breakpoints: `tick` in song ticks, `value` in the target's own range |
+| `muted` | boolean | *optional* [`false`] |
 
 ## A real excerpt
 
@@ -185,18 +236,31 @@ rules, in order:
 - `swing`: not finite becomes 0, then it is clamped to 0 to 1 and snapped to whole percent.
 - `master_volume`: not finite becomes 0.8, then clamped to 0 to 1.
 - `master_pitch`: not finite becomes 0, then clamped to -12 to 12.
+- `count_in_bars`: the longest of 0, 1, 2 or 4 that is not above the value (3 becomes 2, 8 becomes 4).
 
 **Mixer**
 - `mixer` is cut or padded with fresh default tracks to exactly 127 entries. Each has exactly 10
   slots (padded with empty ones).
-- `volume`, `lowpass`, `delay` and `reverb` are clamped to 0 to 1 and `pan` to -1 to 1. A value that
-  is not finite is replaced by that track's default (volume 0.8, pan 0, lowpass 1, delay 0, reverb 0).
+- `volume`, `lowpass`, `delay`, `reverb`, `drive`, `chorus`, `send_amount` and each `slot_mix` are clamped
+  to 0 to 1 and `pan` and `stereo_sep` to -1 to 1. A value that is not finite is replaced by that
+  track's default (volume 0.8, pan 0, lowpass 1, delay 0, reverb 0, stereo 0, `send_amount` 0).
+- `eq_low`, `eq_mid` and `eq_high` are clamped to -12 to 12 dB, and `filter_reso` to 0 to 0.9 and
+  `delay_feedback` to 0 to 0.88.
+- `slots`, `slot_enabled` and `slot_mix` are padded or cut to 10 entries.
+- `compressor` is repaired field by field, and an insert without one gets it from the old `comp` amount.
+- `route_to` above 125 or pointing at the track itself goes to Master. `send_to` is cleared unless it
+  names an insert from 1 to 125 other than the track itself.
+- Loops are broken: a route or send that would lead back to its own track (through OUT and SEND links)
+  is cleared. Tracks are checked in index order, and each link that would close a loop is dropped.
+- `loop_range` is clamped to the song and dropped when its end is not after its start.
+- `track_mutes` and `track_solos` are cut or padded to 500 entries.
 
 **Playlist**
 - `track_names` is cut or padded (`Track 1`, `Track 2`, …) to exactly 500.
 
 **Channels**
 - An empty `channels` list gets one Kick.
+- `solo` is read as `false` when missing.
 - `insert` is limited to 125. `volume` is clamped to 0 to 1 (not finite becomes 0.8), `pan` to
   -1 to 1 (not finite becomes 0), `pitch` to -24 to 24 (not finite becomes 0).
 - If any `params` value is not finite, all `params` of that channel are replaced by the

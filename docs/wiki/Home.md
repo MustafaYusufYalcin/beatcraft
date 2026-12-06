@@ -20,7 +20,7 @@ BeatCraft is **early alpha**. Today it can:
   ping-pong delay, room reverb, soft limiter);
 - play eleven built-in instruments;
 - save projects as `.beatcraft.json` files and render the song to a 44.1 kHz WAV file;
-- run 19 commands from the CLI and an MCP server;
+- run 28 commands from the CLI and an MCP server;
 - run natively on macOS, Windows and Linux, and in the browser (WebAssembly).
 
 Not yet: audio recording, sample loading, automation clips, MIDI input, plugins. The app's
@@ -33,7 +33,7 @@ from outside.
 |---|---|
 | [Getting Started](Getting-Started) | Build, run, window layout, shortcuts, where files are saved |
 | [Your First Beat](Your-First-Beat) | The same house beat built in the app, from the terminal and as one MCP call |
-| [Command Reference](Command-Reference) | All 19 commands and the `beatcraft-cli` program |
+| [Command Reference](Command-Reference) | All 28 commands and the `beatcraft-cli` program |
 | [MCP Setup](MCP-Setup) | Connect an AI assistant to BeatCraft |
 | [Project File Format](Project-File-Format) | The `.beatcraft.json` fields and what is repaired on load |
 | [Architecture](Architecture) | Binaries, modules and how the window and the audio thread talk |

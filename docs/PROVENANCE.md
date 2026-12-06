@@ -10,8 +10,11 @@ These rules are ours and are explained in the wiki's [Sound Engine](wiki/Sound-E
 - the cubic volume taper, the default channel level and the top of the mixer fader;
 - swing in whole percent, delaying off-beat steps by up to half a step;
 - the tempo range (20 to 400 BPM), tap tempo and the tempo read back from an export;
+- the count-in lengths (0, 1, 2 or 4 bars) before live playback, and the metronome click that marks them;
 - the 1000-bar song limit;
 - every instrument and effect in `src/synth.rs`, the icon in `src/icon.rs` and the demo song.
+- the 3-band biquad EQ uses Robert Bristow-Johnson's public-domain Audio EQ Cookbook equations (Low Shelf, Peaking, High Shelf in Direct Form II Transposed).
+- the compressor (`apply_compressor` in `src/synth.rs`) is our own implementation of the standard feed-forward structure described in public literature, for example Giannoulis, Massberg and Reiss, "Digital Dynamic Range Compressor Design: A Tutorial and Analysis" (Journal of the Audio Engineering Society, 2012): a stereo-linked peak detector whose level goes through an attack/release envelope follower, and a hard-knee gain computer in dB applied to that envelope. The ranges and defaults (-18 dB, 4:1, 5 ms, 100 ms, 0 dB) are ours. The conversion of the older single compressor amount into the five settings (`Compressor::from_legacy_amount`) is ours too, and was chosen to keep the old amount's curve. No code, presets or values were taken from another program.
 
 ## Conventions we share with other pattern-based sequencers
 
@@ -32,6 +35,15 @@ and the four drums of an empty project.
 
 BeatCraft is not affiliated with that program or its publisher, and uses none of its code, sounds,
 presets, artwork or text.
+
+## WAV export formats
+
+The export writes the public RIFF/WAVE layout: a `fmt ` chunk of 16 bytes with format tag 1 (PCM), 2
+channels, the sample rate, a byte rate of rate × block align, a block align of channels × bytes per
+sample, and the bit count. 24-bit samples are three little-endian bytes of a two's-complement value.
+The source is the public specification "Multimedia Programming Interface and Data Specifications 1.0"
+(Microsoft and IBM, 1991), its RIFF and WAVE sections. The choice of 44.1 kHz (the default) and 48 kHz,
+and of 16-bit and 24-bit, is ours: the two most common PCM rates and depths.
 
 ## What changed in 0.2.0
 

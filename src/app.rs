@@ -3,17 +3,40 @@
 use crate::edit::{self, History, Selection, Snap};
 use crate::engine::{self, Cmd, SharedRef};
 use crate::model::*;
+use crate::store;
 use crate::widgets::{self, col};
 use egui::{vec2, Align2, Color32, FontId, Key, RichText, Sense, Stroke};
 use std::path::PathBuf;
+
+/// Active editing tool in the piano roll.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PianoTool {
+    Draw,
+    Paint,
+    Slice,
+    Mute,
+    Select,
+}
+
+/// Active editing tool in the playlist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlaylistTool {
+    Draw,
+    Slice,
+    Mute,
+    Select,
+}
 
 /// A drag in the piano roll. `Move` carries the selected notes as they were when the
 /// drag began, so the whole selection moves by one offset without drifting.
 #[derive(Clone, PartialEq)]
 pub enum NoteDrag {
     Move { anchor: usize, grab_ticks: f32, grab_key: i32, orig: Vec<(usize, Note)> },
-    Resize { idx: usize },
+    Resize { anchor: usize, orig: Vec<(usize, u32)> },
     Marquee { from: egui::Pos2 },
+    Paint { last_slot: Option<(u32, u8)> },
+    Slice { from: egui::Pos2 },
+    MuteToggle { target_muted: bool, touched: Vec<usize> },
 }
 
 #[derive(Clone, PartialEq)]
@@ -21,6 +44,8 @@ pub enum ClipDrag {
     Move { anchor: usize, grab_ticks: f32, grab_track: i64, orig: Vec<(usize, Clip)> },
     Resize { idx: usize },
     Marquee { from: egui::Pos2 },
+    Slice { from: egui::Pos2 },
+    LoopSelect { from_tick: u32 },
 }
 
 /// Which editor the edit shortcuts (copy, paste, delete, arrows) act on.
@@ -28,6 +53,7 @@ pub enum ClipDrag {
 pub enum Focus {
     Piano,
     Playlist,
+    Rack,
 }
 
 /// One edit-menu action, run on the focused editor.
@@ -47,11 +73,47 @@ pub enum EditAction {
     Track(i64),
 }
 
+/// The export window's choices: the loop range instead of the whole song, the sample rate and the bit depth.
+#[derive(Clone, Copy)]
+pub struct ExportPick {
+    pub loop_only: bool,
+    pub sample_rate: u32,
+    pub bits: u16,
+}
+
+impl Default for ExportPick {
+    fn default() -> Self {
+        Self { loop_only: false, sample_rate: SAMPLE_RATE, bits: 16 }
+    }
+}
+
+/// A request to replace the current project, held while the unsaved-changes prompt is open.
+#[derive(Clone)]
+pub enum Switch {
+    New,
+    Demo,
+    Saved(store::Saved),
+}
+
 pub struct App {
     pub project: Project,
     pub shared: SharedRef,
     _audio: engine::AudioOut,
     pub dirty: bool,
+    /// Fingerprint of the project as last written to disk or browser storage (an explicit save or an
+    /// autosave). The autosave tick compares against it, because `dirty` is cleared every frame.
+    persisted_fp: u64,
+    /// Seconds on the egui clock at which the next autosave check is due.
+    next_autosave: f64,
+    /// An autosave newer than the last save, waiting for the user to Recover or Discard it.
+    pending_recovery: Option<Project>,
+    /// The recovery window was closed with its X. The offer stays pending, so the autosave it came
+    /// from is never overwritten; the window is just not drawn again until the next start.
+    recovery_hidden: bool,
+    /// Fingerprint at the last explicit save or open (not an autosave). Changes after it are unsaved.
+    saved_fp: u64,
+    /// A New, demo or Open request waiting for the user to answer the unsaved-changes prompt.
+    pending_switch: Option<Switch>,
     // view state
     pub show_rack: bool,
     pub show_piano: bool,
@@ -59,20 +121,46 @@ pub struct App {
     pub show_browser: bool,
     pub show_channel: bool,
     pub show_help: bool,
+    pub show_open: bool,
+    pub show_export: bool,
+    pub export_pick: ExportPick,
     pub selected_channel: usize,
     pub selected_insert: usize,
     pub current_pattern: usize,
     pub song_mode: bool,
     pub playing: bool,
+    /// The count-in length the CNT button turns back on with (1, 2 or 4 bars).
+    pub count_in_pick: u8,
+    pub recording: bool,
+    /// The engine is in the count-in before playback (the playhead is held, so nothing is recorded).
+    pub counting_in: bool,
+    pub rec_held: Vec<(Key, u8, u32)>,
+    pub renaming_pattern: bool,
     // read back from the engine
     pub pos_ticks: f64,
     pub meters: Vec<[f32; 2]>,
+    pub peak_hold: Vec<[f32; 2]>,
     pub scope: Vec<f32>,
     pub load: f32,
     pub voices: usize,
     pub audio_ok: bool,
     pub device: String,
     // editors
+    pub show_graph: bool,
+    pub step_paint: Option<(usize, f32)>,
+    pub piano_tool: PianoTool,
+    pub piano_scale: edit::Scale,
+    pub piano_root: u8,
+    pub snap_to_scale: bool,
+    pub chord_stamp: edit::ChordStamp,
+    pub humanize_seed: u32,
+    pub playlist_tool: PlaylistTool,
+    pub renaming_track: Option<usize>,
+    /// A rename field was just opened: it takes keyboard focus on this frame, so typing reaches it.
+    pub focus_rename: bool,
+    pub show_automation: bool,
+    pub selected_auto: usize,
+    pub auto_drag: Option<(usize, usize)>,
     pub note_drag: Option<NoteDrag>,
     pub last_note_len: u32,
     pub piano_zoom: f32,
@@ -89,6 +177,13 @@ pub struct App {
     pub clip_sel: Selection,
     pub note_clipboard: Vec<Note>,
     pub clip_clipboard: Vec<Clip>,
+    /// The channel-rack step rectangle, with the pattern it belongs to.
+    pub rack_sel: Option<(usize, edit::StepRect)>,
+    /// The cell where a rack selection drag started; set while the mouse is held.
+    pub rack_drag: Option<(usize, usize)>,
+    /// The last rack cell clicked (channel, step): where a paste lands when nothing is selected.
+    pub rack_cursor: (usize, usize),
+    pub rack_clipboard: edit::StepClip,
     pub piano_cursor: u32,
     pub playlist_cursor: (u32, usize),
     sel_shape: (usize, usize),
@@ -110,29 +205,59 @@ impl App {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(engine::Shared::new(project.clone())));
         let audio = engine::start_audio(shared.clone(), screenshot.is_none());
         let history = History::new(&project);
+        let persisted_fp = project_fingerprint(&project);
         let mut app = Self {
             project,
             shared,
             _audio: audio,
             dirty: false,
+            persisted_fp,
+            next_autosave: AUTOSAVE_INTERVAL_SECS,
+            pending_recovery: None,
+            recovery_hidden: false,
+            saved_fp: persisted_fp,
+            pending_switch: None,
             show_rack: true,
             show_piano: true,
             show_mixer: true,
             show_browser: true,
             show_channel: false,
             show_help: false,
+            show_open: false,
+            show_export: false,
+            export_pick: ExportPick::default(),
             selected_channel: 4,
             selected_insert: 5,
             current_pattern: 0,
             song_mode: true,
             playing: false,
+            count_in_pick: 1,
+            recording: false,
+            counting_in: false,
+            rec_held: Vec::new(),
+            renaming_pattern: false,
             pos_ticks: 0.0,
             meters: vec![[0.0; 2]; MIXER_TRACKS],
+            peak_hold: vec![[0.0; 2]; MIXER_TRACKS],
             scope: vec![0.0; 1024],
             load: 0.0,
             voices: 0,
             audio_ok: false,
             device: String::new(),
+            show_graph: false,
+            step_paint: None,
+            piano_tool: PianoTool::Draw,
+            piano_scale: edit::Scale::Minor,
+            piano_root: 9, // A minor matches the demo song
+            snap_to_scale: false,
+            chord_stamp: edit::ChordStamp::Single,
+            humanize_seed: 2026,
+            playlist_tool: PlaylistTool::Draw,
+            renaming_track: None,
+            focus_rename: false,
+            show_automation: false,
+            selected_auto: 0,
+            auto_drag: None,
             note_drag: None,
             last_note_len: STEP_TICKS * 2,
             piano_zoom: 1.0,
@@ -148,6 +273,10 @@ impl App {
             clip_sel: Selection::default(),
             note_clipboard: Vec::new(),
             clip_clipboard: Vec::new(),
+            rack_sel: None,
+            rack_drag: None,
+            rack_cursor: (0, 0),
+            rack_clipboard: edit::StepClip::default(),
             piano_cursor: 0,
             playlist_cursor: (0, 0),
             sel_shape: (0, 0),
@@ -160,10 +289,17 @@ impl App {
             first_frame: true,
             screenshot,
         };
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = &open {
-            app.load(path);
+            app.load_file(path);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = open;
         app.history.reset(&app.project);
+        if app.screenshot.is_none() {
+            let autosave = store::autosave_read();
+            app.pending_recovery = recovery_offer(autosave.as_ref().map(|(ms, text)| (*ms, text.as_str())), store::last_save_ms());
+        }
         if app.screenshot.is_some() {
             // show something alive in the check picture
             app.playing = true;
@@ -194,6 +330,8 @@ impl App {
                         self.selected_channel = self.selected_channel.min(self.project.channels.len().saturating_sub(1));
                         self.note_sel.clear();
                         self.clip_sel.clear();
+                        self.rack_sel = None;
+                        self.rack_drag = None;
                         self.note_drag = None;
                         self.clip_drag = None;
                         self.send(Cmd::Panic);
@@ -209,6 +347,7 @@ impl App {
         match self.focus {
             Focus::Piano => self.edit_notes(a),
             Focus::Playlist => self.edit_clips(a),
+            Focus::Rack => self.edit_rack(a),
         }
         // the engine plays from its own copy; send it the edited project
         self.mark();
@@ -256,6 +395,59 @@ impl App {
             EditAction::Transpose(semis) if had => {
                 edit::transpose_selected(notes, &self.note_sel, semis, crate::piano::LOW_KEY, crate::piano::HIGH_KEY - 1);
             }
+            _ => {}
+        }
+    }
+
+    /// Copy, cut, paste, delete and select-all on the channel rack's step rectangle.
+    fn edit_rack(&mut self, a: EditAction) {
+        let pi = self.current_pattern;
+        let pat = &mut self.project.patterns[pi];
+        let (channels, steps) = (pat.data.len(), pat.steps);
+        // a selection taken in another pattern, or one the pattern has shrunk away from, is dropped
+        if let Some((owner, rect)) = self.rack_sel {
+            if owner != pi || rect.clipped(channels, steps) != Some(rect) {
+                self.rack_sel = None;
+            }
+        }
+        let had = self.rack_sel.map(|(_, r)| r);
+        match a {
+            EditAction::Copy | EditAction::Cut => {
+                if let Some(rect) = had {
+                    self.rack_clipboard = edit::copy_steps(&pat.data, rect, steps);
+                    let (rows, cols) = self.rack_clipboard.size();
+                    self.clipboard_text = Some(format!("BeatCraft: {rows} x {cols} steps"));
+                    if a == EditAction::Cut {
+                        edit::clear_steps(&mut pat.data, rect, steps);
+                        self.rack_sel = None;
+                    }
+                    self.hint = format!("{} {rows} x {cols} step(s)", if a == EditAction::Cut { "Cut" } else { "Copied" });
+                } else {
+                    self.hint = "Select steps first (Shift+drag on the channel rack)".into();
+                }
+            }
+            EditAction::Paste => {
+                if self.rack_clipboard.is_empty() {
+                    self.hint = "Nothing copied".into();
+                } else {
+                    let at = had.map_or(self.rack_cursor, |r| r.origin());
+                    if let Some(rect) = edit::paste_steps(&mut pat.data, &self.rack_clipboard, at, steps) {
+                        self.rack_sel = Some((pi, rect));
+                        self.hint = format!("Pasted {} x {} steps", rect.ch1 - rect.ch0 + 1, rect.s1 - rect.s0 + 1);
+                    } else {
+                        self.hint = "Paste is outside the pattern".into();
+                    }
+                }
+            }
+            EditAction::Delete => {
+                if let Some(rect) = had {
+                    edit::clear_steps(&mut pat.data, rect, steps);
+                    self.rack_sel = None;
+                }
+            }
+            EditAction::SelectAll => self.rack_sel = edit::StepRect::all(channels, steps).map(|r| (pi, r)),
+            EditAction::SelectNone => self.rack_sel = None,
+            // the rack has no notes to move, transpose or duplicate
             _ => {}
         }
     }
@@ -314,7 +506,9 @@ impl App {
     fn sync_from_engine(&mut self) {
         if let Ok(s) = self.shared.lock() {
             self.pos_ticks = s.pos_ticks;
+            self.counting_in = s.counting_in;
             self.meters.clone_from(&s.meters);
+            self.peak_hold.clone_from(&s.peak_hold);
             let n = s.scope.len();
             for i in 0..n {
                 self.scope[i] = s.scope[(s.scope_pos + i) % n];
@@ -340,16 +534,85 @@ impl App {
         self.dirty = false;
     }
 
+    fn flush_recording_notes(&mut self) {
+        if self.rec_held.is_empty() {
+            return;
+        }
+        let now_tick = self.record_tick();
+        let pi = self.current_pattern;
+        let ci = self.selected_channel;
+        if pi < self.project.patterns.len() && ci < self.project.channels.len() {
+            let pat_len = self.project.patterns[pi].length_ticks();
+            for (_, midi, start) in self.rec_held.drain(..) {
+                let len = if now_tick > start { now_tick - start } else { pat_len.saturating_sub(start).max(STEP_TICKS) }.max(STEP_TICKS / 2);
+                self.project.patterns[pi].data[ci].notes.push(Note { key: midi, start, len, vel: 0.85, muted: false });
+            }
+            self.mark();
+        } else {
+            self.rec_held.clear();
+        }
+    }
+
+    fn record_tick(&self) -> u32 {
+        let pat_len = self.project.patterns.get(self.current_pattern).map(|p| p.length_ticks()).unwrap_or(BAR_TICKS).max(1);
+        let raw = (self.pos_ticks as u32) % pat_len;
+        if self.snap == Snap::Off {
+            raw
+        } else {
+            self.snap.round(raw as f32) % pat_len
+        }
+    }
+
+    /// The MET button and ⌘M / Ctrl+M: the metronome click, saved with the project.
+    fn toggle_metronome(&mut self) {
+        self.project.metronome = !self.project.metronome;
+        self.mark();
+        self.hint = if self.project.metronome { "Metronome on".into() } else { "Metronome off".into() };
+    }
+
+    /// The count-in before playback. A length of 0 turns it off; the last length picked is kept
+    /// for turning it on again.
+    fn set_count_in(&mut self, bars: u8) {
+        if bars > 0 {
+            self.count_in_pick = bars;
+        }
+        self.project.count_in_bars = bars;
+        self.mark();
+        self.hint = match bars {
+            0 => "Count-in off".into(),
+            1 => "Count-in: 1 bar".into(),
+            n => format!("Count-in: {n} bars"),
+        };
+    }
+
+    /// The CNT button and ⌘P / Ctrl+P.
+    fn toggle_count_in(&mut self) {
+        let next = if self.project.count_in_bars == 0 { self.count_in_pick } else { 0 };
+        self.set_count_in(next);
+    }
+
     pub fn toggle_play(&mut self) {
         self._audio.resume();
+        if self.playing {
+            self.flush_recording_notes();
+        }
         self.playing = !self.playing;
         if let Ok(mut s) = self.shared.lock() {
             s.playing = self.playing;
         }
-        self.hint = if self.playing { "Playing".into() } else { "Paused".into() };
+        self.hint = if self.playing {
+            if self.recording {
+                "Recording… play notes on the keyboard".into()
+            } else {
+                "Playing".into()
+            }
+        } else {
+            "Paused".into()
+        };
     }
 
     pub fn stop(&mut self) {
+        self.flush_recording_notes();
         self.playing = false;
         if let Ok(mut s) = self.shared.lock() {
             s.playing = false;
@@ -364,22 +627,149 @@ impl App {
         }
     }
 
-    fn projects_dir() -> PathBuf {
-        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join("Music").join("BeatCraft")
-    }
-
     fn save(&mut self) {
-        let dir = Self::projects_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join(format!("{}.beatcraft.json", sanitize(&self.project.name)));
-        match serde_json::to_string_pretty(&self.project).map(|j| std::fs::write(&file, j)) {
-            Ok(Ok(())) => self.hint = format!("Saved to {}", file.display()),
-            _ => self.hint = "Could not save the project".into(),
+        let Ok(json) = serde_json::to_string_pretty(&self.project) else {
+            self.hint = "Could not save the project".into();
+            return;
+        };
+        match store::write(&sanitize(&self.project.name), &json) {
+            Ok(place) => {
+                let fp = project_fingerprint(&self.project);
+                self.persisted_fp = fp;
+                self.saved_fp = fp;
+                self.hint = format!("Saved to {place}");
+            }
+            Err(_) => self.hint = "Could not save the project".into(),
         }
     }
 
-    fn load(&mut self, path: &std::path::Path) {
+    /// The autosave tick: writes the project when it differs from what is already persisted. While a
+    /// recovery offer is open the autosave is left alone, so the offered copy is not overwritten.
+    fn autosave_tick(&mut self) {
+        if self.pending_recovery.is_some() {
+            return;
+        }
+        let fp = project_fingerprint(&self.project);
+        if fp == self.persisted_fp {
+            return;
+        }
+        let Ok(json) = serde_json::to_string(&self.project) else {
+            return;
+        };
+        match store::autosave_write(&json) {
+            Ok(()) => self.persisted_fp = fp,
+            Err(_) => self.hint = "Autosave failed: the project could not be written".into(),
+        }
+    }
+
+    /// Shown at start when an autosave is newer than the last save. Recover loads it; Discard
+    /// removes it; closing the window leaves it for the next start.
+    fn recovery_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut choice = None;
+        egui::Window::new("Recover autosaved project?").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label("BeatCraft found work that was autosaved after your last save.");
+            ui.horizontal(|ui| {
+                if ui.button("Recover").clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        match choice {
+            Some(true) => {
+                if let Some(p) = self.pending_recovery.take() {
+                    // the recovered work is not saved yet: the autosave already holds it, the last explicit save does not
+                    self.replace_project(p);
+                    self.persisted_fp = project_fingerprint(&self.project);
+                    self.hint = "Recovered the autosaved project".into();
+                }
+            }
+            Some(false) => {
+                self.pending_recovery = None;
+                store::autosave_discard();
+                self.hint = "Autosave discarded".into();
+            }
+            None if !open => self.recovery_hidden = true,
+            None => {}
+        }
+    }
+
+    /// The unsaved-changes prompt: New, demo or Open would replace a project with changes that were
+    /// never saved. Save writes the project first, Discard goes on without saving, Cancel keeps it.
+    fn switch_window(&mut self, ctx: &egui::Context) {
+        let mut choice = None;
+        egui::Window::new("Unsaved changes").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label("This project has changes that are not saved yet.");
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(2);
+                }
+            });
+        });
+        match choice {
+            Some(0) => {
+                if let Some(next) = self.pending_switch.take() {
+                    self.save();
+                    // a failed save leaves the project as it was, so the switch does not go ahead
+                    if !self.has_unsaved() {
+                        self.apply_switch(next);
+                    } else {
+                        self.pending_switch = Some(next);
+                    }
+                }
+            }
+            Some(1) => {
+                if let Some(next) = self.pending_switch.take() {
+                    // the autosave holds this project's unsaved work, so it goes too, unless it is a
+                    // recovery offer that has not been answered yet
+                    if self.pending_recovery.is_none() {
+                        store::autosave_discard();
+                    }
+                    self.apply_switch(next);
+                }
+            }
+            Some(_) => self.pending_switch = None,
+            None => {}
+        }
+    }
+
+    /// True when the project differs from its last explicit save or open.
+    fn has_unsaved(&self) -> bool {
+        project_fingerprint(&self.project) != self.saved_fp
+    }
+
+    /// Replaces the project now, or asks first when the current one has unsaved changes.
+    fn request_switch(&mut self, next: Switch) {
+        if self.has_unsaved() {
+            self.pending_switch = Some(next);
+        } else {
+            self.apply_switch(next);
+        }
+    }
+
+    fn apply_switch(&mut self, next: Switch) {
+        match next {
+            Switch::New => {
+                self.set_project(Project::empty());
+                self.hint = "New project".into();
+            }
+            Switch::Demo => self.set_project(Project::demo()),
+            Switch::Saved(saved) => self.open_saved(&saved),
+        }
+    }
+
+    /// Opens a project file named on the command line. The browser build has no files to open.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_file(&mut self, path: &std::path::Path) {
         match std::fs::read_to_string(path).ok().and_then(|t| Project::from_json(&t).ok()) {
             Some(p) => {
                 self.set_project(p);
@@ -389,7 +779,28 @@ impl App {
         }
     }
 
+    /// Opens a saved project (from the FILE menu, ⌘O, the browser or the Open window).
+    fn open_saved(&mut self, saved: &store::Saved) {
+        match store::read(&saved.key).and_then(|t| Project::from_json(&t).ok()) {
+            Some(p) => {
+                self.set_project(p);
+                self.hint = format!("Opened {}", saved.name);
+            }
+            None => self.hint = "Could not open that file".into(),
+        }
+    }
+
+    /// Makes `p` the open project as a new or opened one: it counts as saved, so only later edits are unsaved.
     pub fn set_project(&mut self, p: Project) {
+        self.replace_project(p);
+        let fp = project_fingerprint(&self.project);
+        self.persisted_fp = fp;
+        self.saved_fp = fp;
+    }
+
+    /// Swaps in another project and clears everything that was selected in the old one. The
+    /// caller decides which fingerprint the new project starts with.
+    fn replace_project(&mut self, p: Project) {
         self.stop();
         self.project = p;
         self.current_pattern = 0;
@@ -401,32 +812,78 @@ impl App {
         self.clip_sel.clear();
         self.note_drag = None;
         self.clip_drag = None;
+        self.rack_sel = None;
+        self.rack_drag = None;
         self.mark();
     }
 
-    fn export(&mut self) {
+    /// Export (⌘R, or FILE, Export song to WAV): the export window's choices, written to the
+    /// projects folder. Returns false, with the reason in the hint, when nothing was written.
+    fn export_song(&mut self) -> bool {
         if self.project.clips.is_empty() {
             self.hint = "The playlist is empty: add clips first".into();
-            return;
+            return false;
         }
-        let dir = Self::projects_dir();
+        let range = if self.export_pick.loop_only {
+            match self.project.loop_range {
+                Some(r) => Some(r),
+                None => {
+                    self.hint = "There is no loop range: right-drag on the playlist ruler to set one".into();
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        let opts = engine::ExportOptions { range, sample_rate: self.export_pick.sample_rate, bits: self.export_pick.bits };
+        let suffix =
+            format!("{}{}{}", if range.is_some() { "-loop" } else { "" }, if opts.sample_rate == 48000 { "-48k" } else { "" }, if opts.bits == 24 { "-24bit" } else { "" });
+        let dir = store::projects_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join(format!("{}.wav", sanitize(&self.project.name)));
-        match engine::export_wav(&self.project, &file) {
+        let file = dir.join(format!("{}{}.wav", sanitize(&self.project.name), suffix));
+        match engine::export_wav_with(&self.project, &file, &opts) {
             Ok(info) => {
                 let bpm = info.measured_bpm.map(|b| format!("{b:.0} BPM")).unwrap_or_else(|| "tempo not measured".into());
                 self.hint = format!("Exported {:.1} s ({}) to {}", info.seconds, bpm, file.display());
+                true
             }
-            Err(e) => self.hint = format!("Export failed: {e}"),
+            Err(e) => {
+                self.hint = format!("Export failed: {e}");
+                false
+            }
         }
     }
 
-    fn saved_projects() -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(Self::projects_dir())
-            .map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.to_string_lossy().ends_with(".beatcraft.json")).collect())
-            .unwrap_or_default();
-        v.sort();
-        v
+    /// The export window: range (whole song or loop range), sample rate and bit depth. It stays open
+    /// when the export cannot run, so the choice can be changed.
+    fn export_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_export;
+        let mut go = false;
+        let has_loop = self.project.loop_range.is_some();
+        egui::Window::new("Export song to WAV").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("Range");
+            ui.radio_value(&mut self.export_pick.loop_only, false, "Whole song");
+            ui.add_enabled_ui(has_loop, |ui| {
+                ui.radio_value(&mut self.export_pick.loop_only, true, "Loop range");
+            });
+            ui.separator();
+            ui.label("Sample rate");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.export_pick.sample_rate, 44100, "44.1 kHz");
+                ui.radio_value(&mut self.export_pick.sample_rate, 48000, "48 kHz");
+            });
+            ui.label("Bit depth");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.export_pick.bits, 16, "16-bit");
+                ui.radio_value(&mut self.export_pick.bits, 24, "24-bit");
+            });
+            ui.separator();
+            go = ui.button("Export").clicked();
+        });
+        self.show_export = open;
+        if go && self.export_song() {
+            self.show_export = false;
+        }
     }
 
     fn tap_tempo(&mut self, now: f64) {
@@ -489,7 +946,13 @@ impl App {
                 }
                 if pressed && modifiers.command {
                     match key {
-                        Key::S => self.save(),
+                        // Save As (Shift+Cmd+S) has no file name prompt yet, so it does nothing here
+                        Key::S if !modifiers.shift => self.save(),
+                        Key::O if !typing && !held => self.show_open = true,
+                        Key::R if FILE_ACCESS && !typing && !held => self.show_export = true,
+                        Key::N if !typing && !held => self.request_switch(Switch::New),
+                        Key::M if !typing => self.toggle_metronome(),
+                        Key::P if !typing => self.toggle_count_in(),
                         Key::D if !typing && !held => self.edit(EditAction::Duplicate),
                         Key::A if !typing && !held => self.edit(EditAction::SelectAll),
                         _ => {}
@@ -497,14 +960,34 @@ impl App {
                     continue;
                 }
                 if typing {
+                    // a note held when a text field took focus still gets its release
+                    if !pressed && qwerty_semitone(key).is_some() {
+                        self.release_qwerty(key);
+                    }
+                    continue;
+                }
+                // Alt, Ctrl and ⌘ with a letter never play a note or fire a bare shortcut. Alt+letter
+                // picks a piano-roll tool; the other combinations do nothing.
+                if pressed && (modifiers.alt || modifiers.ctrl || modifiers.mac_cmd) {
+                    if modifiers.alt && !modifiers.ctrl && !modifiers.mac_cmd {
+                        if let Some(tool) = piano_tool_for_key(key) {
+                            self.select_piano_tool(tool);
+                        }
+                    }
                     continue;
                 }
                 if pressed {
                     match key {
                         Key::Delete | Key::Backspace if !held => self.edit(EditAction::Delete),
                         Key::Escape if !held => self.edit(EditAction::SelectNone),
+                        Key::Space if modifiers.shift => self.audition_selected(),
                         Key::Space => self.toggle_play(),
-                        Key::F5 => self.show_rack = !self.show_rack,
+                        Key::F5 => {
+                            let any_open = self.show_rack || self.show_piano;
+                            self.show_rack = !any_open;
+                            self.show_piano = !any_open;
+                            self.focus = Focus::Playlist;
+                        }
                         Key::F6 => self.show_rack = !self.show_rack,
                         Key::F7 => self.show_piano = !self.show_piano,
                         Key::F8 => self.show_browser = !self.show_browser,
@@ -521,16 +1004,41 @@ impl App {
                 if let Some(semi) = qwerty_semitone(key) {
                     let k = (self.octave * 12 + semi).clamp(0, 127) as u8;
                     let ch = self.selected_channel;
+                    // a note starts only from a plain key; releases always go through, so no note sticks
                     if pressed {
-                        if !self.held_keys.iter().any(|(hk, _)| *hk == key) {
+                        if plays_note(modifiers) && !self.held_keys.iter().any(|(hk, _)| *hk == key) {
                             self.held_keys.push((key, k));
                             self.send(Cmd::NoteOn { ch, key: k, vel: 0.85 });
+                            // keys pressed during the count-in sound but are not recorded: the playhead is held there
+                            if self.recording && self.playing && !self.counting_in {
+                                let start = self.record_tick();
+                                self.rec_held.push((key, k, start));
+                            }
                         }
-                    } else if let Some(i) = self.held_keys.iter().position(|(hk, _)| *hk == key) {
-                        let (_, k) = self.held_keys.remove(i);
-                        self.send(Cmd::NoteOff { ch, key: k });
+                    } else {
+                        self.release_qwerty(key);
                     }
                 }
+            }
+        }
+    }
+
+    /// A qwerty key let go: its note stops, and a live recording of it is written into the pattern.
+    fn release_qwerty(&mut self, key: Key) {
+        let ch = self.selected_channel;
+        if let Some(i) = self.held_keys.iter().position(|(hk, _)| *hk == key) {
+            let (_, k) = self.held_keys.remove(i);
+            self.send(Cmd::NoteOff { ch, key: k });
+        }
+        if let Some(ri) = self.rec_held.iter().position(|(hk, _, _)| *hk == key) {
+            let (_, midi, start) = self.rec_held.remove(ri);
+            let now_tick = self.record_tick();
+            let pi = self.current_pattern;
+            if pi < self.project.patterns.len() && ch < self.project.channels.len() {
+                let pat_len = self.project.patterns[pi].length_ticks();
+                let len = if now_tick > start { now_tick - start } else { pat_len.saturating_sub(start).max(STEP_TICKS) }.max(STEP_TICKS / 2);
+                self.project.patterns[pi].data[ch].notes.push(Note { key: midi, start, len, vel: 0.85, muted: false });
+                self.mark();
             }
         }
     }
@@ -539,38 +1047,48 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("menu").exact_height(24.0).frame(egui::Frame::new().fill(col::DARK).inner_margin(egui::Margin::symmetric(6, 2))).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("◆ BeatCraft").color(col::ACCENT).strong());
+                let (dr, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                let c = dr.center();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![egui::pos2(c.x, dr.top()), egui::pos2(dr.right(), c.y), egui::pos2(c.x, dr.bottom()), egui::pos2(dr.left(), c.y)],
+                    col::ACCENT,
+                    Stroke::NONE,
+                ));
+                ui.label(RichText::new("BeatCraft").color(col::ACCENT).strong());
                 ui.add_space(8.0);
                 ui.menu_button("FILE", |ui| {
-                    if ui.button("New (basic drums)").clicked() {
-                        self.set_project(Project::empty());
+                    if ui.button("New (basic drums)   ⌘N").clicked() {
+                        self.request_switch(Switch::New);
                         ui.close();
                     }
                     if ui.button("Open demo song").clicked() {
-                        self.set_project(Project::demo());
+                        self.request_switch(Switch::Demo);
                         ui.close();
                     }
+                    // saves go to the projects folder, or to this browser's storage on the web
                     if ui.button("Save   ⌘S").clicked() {
                         self.save();
                         ui.close();
                     }
-                    ui.menu_button("Open saved", |ui| {
-                        let list = Self::saved_projects();
+                    ui.menu_button("Open saved   ⌘O", |ui| {
+                        let list = store::list();
                         if list.is_empty() {
                             ui.label("Nothing saved yet");
                         }
-                        for p in list {
-                            let name = p.file_name().map(|n| n.to_string_lossy().replace(".beatcraft.json", "")).unwrap_or_default();
-                            if ui.button(name).clicked() {
-                                self.load(&p);
+                        for s in list {
+                            if ui.button(s.name.clone()).clicked() {
+                                self.request_switch(Switch::Saved(s));
                                 ui.close();
                             }
                         }
                     });
-                    ui.separator();
-                    if ui.button("Export song to WAV").clicked() {
-                        self.export();
-                        ui.close();
+                    // exporting writes a WAV file, so the browser build has no export
+                    if FILE_ACCESS {
+                        ui.separator();
+                        if ui.button("Export song to WAV...   ⌘R").clicked() {
+                            self.show_export = true;
+                            ui.close();
+                        }
                     }
                 });
                 ui.menu_button("EDIT", |ui| {
@@ -600,6 +1118,7 @@ impl App {
                         RichText::new(match self.focus {
                             Focus::Piano => "Acts on: piano roll",
                             Focus::Playlist => "Acts on: playlist",
+                            Focus::Rack => "Acts on: channel rack",
                         })
                         .size(10.0)
                         .color(col::DIM),
@@ -619,12 +1138,16 @@ impl App {
                         self.mark();
                         ui.close();
                     }
+                    if ui.button("Rename current pattern").clicked() {
+                        self.renaming_pattern = true;
+                        self.focus_rename = true;
+                        ui.close();
+                    }
                     if ui.button("Clone current pattern").clicked() {
-                        let mut p = self.project.patterns[self.current_pattern].clone();
-                        p.name = format!("{} copy", p.name);
-                        self.project.patterns.push(p);
-                        self.current_pattern = self.project.patterns.len() - 1;
-                        self.mark();
+                        if let Some(np) = self.project.clone_pattern(self.current_pattern) {
+                            self.current_pattern = np;
+                            self.mark();
+                        }
                         ui.close();
                     }
                     if ui.button("Clear current pattern").clicked() {
@@ -633,6 +1156,15 @@ impl App {
                         p.data.clear();
                         p.ensure_channels(n);
                         self.mark();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.add_enabled(self.project.patterns.len() > 1, egui::Button::new("Delete current pattern")).clicked() {
+                        if self.project.remove_pattern(self.current_pattern) {
+                            self.current_pattern = self.current_pattern.min(self.project.patterns.len() - 1);
+                            self.clip_sel.clear();
+                            self.mark();
+                        }
                         ui.close();
                     }
                 });
@@ -674,13 +1206,40 @@ impl App {
                         self.set_position(0.0);
                     }
                 });
-                if transport_button(ui, if self.playing { "⏸" } else { "▶" }, self.playing, col::GREEN).on_hover_text("Play / pause (Space)").clicked() {
+                if transport_icon(ui, if self.playing { TransportIcon::Pause } else { TransportIcon::Play }, self.playing, col::GREEN)
+                    .on_hover_text("Play / pause (Space)")
+                    .clicked()
+                {
                     self.toggle_play();
                 }
-                if transport_button(ui, "■", false, col::ACCENT).on_hover_text("Stop").clicked() {
+                if transport_icon(ui, TransportIcon::Stop, false, col::ACCENT).on_hover_text("Stop").clicked() {
                     self.stop();
                 }
-                transport_button(ui, "●", false, col::RED).on_hover_text("Record (not in this version)");
+                if transport_icon(ui, TransportIcon::Record, self.recording, col::RED).on_hover_text("Record computer-keyboard notes live into the current pattern").clicked() {
+                    self.recording = !self.recording;
+                    if !self.recording {
+                        self.flush_recording_notes();
+                    }
+                    self.hint = if self.recording { "Record armed — press Space and play keys".into() } else { "Record off".into() };
+                }
+                if widgets::flat_button(ui, "MET", self.project.metronome, 36.0, 34.0, col::ACCENT).on_hover_text("Metronome click (⌘M / Ctrl+M)").clicked() {
+                    self.toggle_metronome();
+                }
+                let count_in = self.project.count_in_bars;
+                let cnt_label = if count_in == 0 { "CNT".to_string() } else { format!("{count_in} BAR") };
+                let cnt = widgets::flat_button(ui, &cnt_label, count_in > 0, 44.0, 34.0, col::ACCENT)
+                    .on_hover_text("Count-in before playback (⌘P / Ctrl+P) · right-click to pick 1, 2 or 4 bars");
+                if cnt.clicked() {
+                    self.toggle_count_in();
+                }
+                cnt.context_menu(|ui| {
+                    for (bars, label) in [(0u8, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")] {
+                        if ui.selectable_label(count_in == bars, label).clicked() {
+                            self.set_count_in(bars);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.add_space(6.0);
                 // tempo LCD
                 let tresp = widgets::lcd(ui, &format!("{:7.3}", self.project.tempo), 92.0, 34.0, 18.0).on_hover_text("Tempo (BPM) – drag up/down, scroll, double-click for 140");
@@ -726,20 +1285,42 @@ impl App {
                         if widgets::flat_button(ui, "◀", false, 18.0, 20.0, col::ACCENT).clicked() && self.current_pattern > 0 {
                             self.current_pattern -= 1;
                         }
-                        let name = self.project.patterns[self.current_pattern].name.clone();
-                        let c = widgets::rgb(self.project.patterns[self.current_pattern].color);
-                        let (r, resp) = ui.allocate_exact_size(vec2(120.0, 20.0), Sense::click());
-                        ui.painter().rect_filled(r, 3.0, col::DARK);
-                        ui.painter().rect_filled(egui::Rect::from_min_size(r.min, vec2(5.0, r.height())), 2.0, c);
-                        ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, &name, FontId::proportional(12.0), col::TEXT);
-                        resp.context_menu(|ui| {
-                            for (i, p) in self.project.patterns.iter().enumerate() {
-                                if ui.button(&p.name).clicked() {
-                                    self.current_pattern = i;
+                        if self.renaming_pattern {
+                            let te = ui.add(egui::TextEdit::singleline(&mut self.project.patterns[self.current_pattern].name).desired_width(116.0));
+                            if std::mem::take(&mut self.focus_rename) {
+                                te.request_focus();
+                            }
+                            if te.changed() {
+                                self.dirty = true;
+                            }
+                            if te.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
+                                self.renaming_pattern = false;
+                            }
+                        } else {
+                            let name = self.project.patterns[self.current_pattern].name.clone();
+                            let c = widgets::rgb(self.project.patterns[self.current_pattern].color);
+                            egui::ComboBox::from_id_salt("pat_pick").width(118.0).selected_text(RichText::new(name).color(c)).show_ui(ui, |ui| {
+                                for i in 0..self.project.patterns.len() {
+                                    let pc = widgets::rgb(self.project.patterns[i].color);
+                                    if ui.selectable_label(i == self.current_pattern, RichText::new(&self.project.patterns[i].name).color(pc)).clicked() {
+                                        self.current_pattern = i;
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Rename current…").clicked() {
+                                    self.renaming_pattern = true;
+                                    self.focus_rename = true;
                                     ui.close();
                                 }
-                            }
-                        });
+                                if ui.button("Clone current").clicked() {
+                                    if let Some(np) = self.project.clone_pattern(self.current_pattern) {
+                                        self.current_pattern = np;
+                                        self.mark();
+                                    }
+                                    ui.close();
+                                }
+                            });
+                        }
                         if widgets::flat_button(ui, "▶", false, 18.0, 20.0, col::ACCENT).clicked() && self.current_pattern + 1 < self.project.patterns.len() {
                             self.current_pattern += 1;
                         }
@@ -773,18 +1354,23 @@ impl App {
                     });
                 }
                 ui.add_space(8.0);
-                // scope
-                let (r, _) = ui.allocate_exact_size(vec2(130.0, 36.0), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(r, 3.0, col::LCD);
-                let n = self.scope.len();
-                let pts: Vec<_> = (0..130)
-                    .map(|i| {
-                        let v = self.scope[n - 520 + i * 4].clamp(-1.0, 1.0);
-                        egui::pos2(r.left() + i as f32, r.center().y - v * 16.0)
-                    })
-                    .collect();
-                p.add(egui::Shape::line(pts, Stroke::new(1.2_f32, col::LCD_TEXT)));
+                // scope + master peak meter
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(126.0, 22.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r, 3.0, col::LCD);
+                    let n = self.scope.len();
+                    let pts: Vec<_> = (0..126)
+                        .map(|i| {
+                            let v = self.scope[n - 504 + i * 4].clamp(-1.0, 1.0);
+                            egui::pos2(r.left() + i as f32, r.center().y - v * 9.5)
+                        })
+                        .collect();
+                    p.add(egui::Shape::line(pts, Stroke::new(1.2_f32, col::LCD_TEXT)));
+                    let (mr, _) = ui.allocate_exact_size(vec2(126.0, 12.0), Sense::hover());
+                    widgets::meter_horiz(ui, mr, self.meters.first().copied().unwrap_or([0.0; 2]), self.peak_hold.first().copied().unwrap_or([0.0; 2]));
+                });
                 // cpu / voices
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -805,6 +1391,12 @@ impl App {
                             *flag = !*flag;
                         }
                     }
+                    let pl_clear = !self.show_rack && !self.show_piano;
+                    if widgets::flat_button(ui, "PL", pl_clear, 32.0, 30.0, col::GREEN).on_hover_text("Focus playlist / toggle windows (F5)").clicked() {
+                        self.show_rack = pl_clear;
+                        self.show_piano = pl_clear;
+                        self.focus = Focus::Playlist;
+                    }
                 });
             });
         });
@@ -824,15 +1416,20 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.add_space(4.0);
-                egui::CollapsingHeader::new(RichText::new("📁 Current project").color(col::TEXT)).default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("Current project").color(col::TEXT).strong()).default_open(true).show(ui, |ui| {
                     egui::CollapsingHeader::new(RichText::new("Patterns").color(col::DIM)).default_open(true).show(ui, |ui| {
                         for i in 0..self.project.patterns.len() {
                             let p = &self.project.patterns[i];
                             let sel = i == self.current_pattern;
-                            let txt = RichText::new(format!("▦ {}", p.name)).color(if sel { col::ACCENT } else { col::TEXT });
-                            if ui.selectable_label(sel, txt).clicked() {
-                                self.current_pattern = i;
-                            }
+                            let pc = widgets::rgb(p.color);
+                            ui.horizontal(|ui| {
+                                let (sw, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                                ui.painter().rect_filled(sw, 1.5, pc);
+                                let txt = RichText::new(&p.name).color(if sel { col::ACCENT } else { col::TEXT });
+                                if ui.selectable_label(sel, txt).clicked() {
+                                    self.current_pattern = i;
+                                }
+                            });
                         }
                     });
                     egui::CollapsingHeader::new(RichText::new("Channels").color(col::DIM)).default_open(true).show(ui, |ui| {
@@ -846,35 +1443,38 @@ impl App {
                         }
                     });
                 });
-                egui::CollapsingHeader::new(RichText::new("📁 Instruments").color(col::TEXT)).default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("Instruments").color(col::TEXT).strong()).default_open(true).show(ui, |ui| {
                     for k in InstKind::ALL {
-                        let r = ui.selectable_label(false, RichText::new(format!("{} {}", if k.is_drum() { "◉" } else { "♫" }, k.label())).color(col::TEXT));
+                        let sym = if k.is_drum() { "•" } else { "♫" };
+                        let r = ui.selectable_label(false, RichText::new(format!("{sym} {}", k.label())).color(col::TEXT));
                         if r.on_hover_text("Click to add to the channel rack").clicked() {
                             self.add_channel(k);
                         }
                     }
                 });
-                egui::CollapsingHeader::new(RichText::new("📁 Effects").color(col::TEXT)).default_open(true).show(ui, |ui| {
-                    for fx in [FxKind::Filter, FxKind::Delay, FxKind::Reverb, FxKind::Limiter] {
+                egui::CollapsingHeader::new(RichText::new("Effects").color(col::TEXT).strong()).default_open(true).show(ui, |ui| {
+                    for fx in FxKind::ALL {
                         let r = ui.selectable_label(false, RichText::new(format!("⚙ {}", fx.label())).color(col::TEXT));
                         if r.on_hover_text("Click to load into the selected mixer track").clicked() {
                             let ins = &mut self.project.mixer[self.selected_insert];
-                            if let Some(slot) = ins.slots.iter_mut().find(|s| s.is_none()) {
+                            if let Some((s, slot)) = ins.slots.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
                                 *slot = Some(fx);
+                                if let Some(en) = ins.slot_enabled.get_mut(s) {
+                                    *en = true;
+                                }
                                 self.hint = format!("{} loaded on {}", fx.label(), ins.name);
                                 self.mark();
                             }
                         }
                     }
                 });
-                egui::CollapsingHeader::new(RichText::new("📁 Projects").color(col::TEXT)).default_open(false).show(ui, |ui| {
-                    if ui.selectable_label(false, "★ Demo song").clicked() {
+                egui::CollapsingHeader::new(RichText::new("Projects").color(col::TEXT).strong()).default_open(false).show(ui, |ui| {
+                    if ui.selectable_label(false, "• Demo song").clicked() {
                         self.set_project(Project::demo());
                     }
-                    for p in Self::saved_projects() {
-                        let name = p.file_name().map(|n| n.to_string_lossy().replace(".beatcraft.json", "")).unwrap_or_default();
-                        if ui.selectable_label(false, format!("▤ {name}")).clicked() {
-                            self.load(&p);
+                    for s in store::list() {
+                        if ui.selectable_label(false, format!("• {}", s.name)).clicked() {
+                            self.open_saved(&s);
                         }
                     }
                 });
@@ -882,25 +1482,94 @@ impl App {
         });
     }
 
+    /// Switches the piano-roll tool (from its button or Alt+letter) and shows the piano roll.
+    pub fn select_piano_tool(&mut self, tool: PianoTool) {
+        self.piano_tool = tool;
+        self.show_piano = true;
+        let name = match tool {
+            PianoTool::Draw => "Draw",
+            PianoTool::Paint => "Paint",
+            PianoTool::Slice => "Slice",
+            PianoTool::Mute => "Mute",
+            PianoTool::Select => "Select",
+        };
+        self.hint = format!("Piano roll tool: {name}");
+    }
+
+    /// Plays the selected piano-roll notes once (Shift+Space or the Sel button). Only the piano
+    /// roll's own selection counts: a selection made on another channel or pattern is not used.
+    pub fn audition_selected(&mut self) {
+        let (pi, ci) = (self.current_pattern, self.selected_channel);
+        if pi >= self.project.patterns.len() || ci >= self.project.channels.len() {
+            return;
+        }
+        if self.note_sel_owner != (pi, ci) || self.note_sel.is_empty() {
+            self.hint = "Select notes in the piano roll to audition them".into();
+            return;
+        }
+        let len = self.project.patterns[pi].data[ci].notes.len();
+        self.note_sel.clamp(len);
+        let play = engine::audition_notes(&self.project.patterns[pi].data[ci].notes, self.note_sel.indexes());
+        if play.is_empty() {
+            self.hint = "The selected notes are muted, so there is nothing to play".into();
+            return;
+        }
+        self.hint = format!("Auditioning {} note(s)", play.len());
+        self.send(Cmd::Audition { ch: ci, notes: play });
+    }
+
+    /// Open (⌘O): the saved projects, the same list as FILE, Open saved.
+    fn open_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_open;
+        let mut chosen = None;
+        egui::Window::new("Open saved project").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let list = store::list();
+            if list.is_empty() {
+                ui.label("Nothing saved yet");
+            }
+            for s in list {
+                if ui.button(s.name.clone()).clicked() {
+                    chosen = Some(s);
+                }
+            }
+        });
+        self.show_open = open;
+        if let Some(s) = chosen {
+            self.request_switch(Switch::Saved(s));
+            self.show_open = false;
+        }
+    }
+
     fn help(&mut self, ctx: &egui::Context) {
         egui::Window::new("Shortcuts").open(&mut self.show_help).collapsible(false).resizable(false).show(ctx, |ui| {
-            for (k, v) in [
+            let mut rows = vec![
                 ("Space", "Play / pause"),
+                ("⇧Space", "Audition the selected piano-roll notes once"),
                 ("L", "Switch pattern / song mode"),
-                ("F6 / F7 / F8 / F9", "Channel rack / piano roll / browser / mixer"),
-                ("Z S X D C … / Q 2 W 3 E …", "Play the selected channel from the computer keyboard"),
+                ("⌘M / Ctrl+M", "Toggle metronome"),
+                ("⌘P / Ctrl+P", "Toggle count-in (1, 2 or 4 bars of clicks before playback; right-click CNT to pick)"),
+                ("F5 / F6 / F7 / F8 / F9", "Playlist / channel rack / piano roll / browser / mixer"),
+                ("Z S X D C … / Q 2 W 3 E …", "Play (or live-record when ● is armed) the selected channel"),
                 ("- / =", "Keyboard octave down / up"),
-                ("⌘S", "Save"),
+                ("Alt+D P C T E", "Piano-roll tool: Draw / Paint / Slice / Mute / Select (Option on Mac)"),
+            ];
+            rows.extend([("⌘N", "New project"), ("⌘O", "Open a saved project"), ("⌘S", "Save")]);
+            if FILE_ACCESS {
+                rows.push(("⌘R", "Export the song to WAV (range, rate, bit depth)"));
+            }
+            rows.extend([
                 ("⌘Z / ⌘⇧Z", "Undo / redo"),
                 ("⌘X ⌘C ⌘V ⌘D", "Cut / copy / paste / duplicate the selection"),
                 ("⌘A · Esc · Del", "Select all · select none · delete the selection"),
                 ("← → / ↑ ↓", "Move the selection on the grid / transpose notes or move clips a track (⇧ = octave)"),
-                ("Piano roll", "Click: add note · drag: move · drag end: length · right click: delete"),
-                ("", "⌘-drag: select an area · ⇧-click: add to the selection · drag a selected note: move them all"),
-                ("Playlist", "Click: place pattern · drag: move · drag end: length · right click: delete"),
-                ("", "⌘-drag: select an area · ⇧-click: add to the selection"),
+                ("Alt (hold)", "Bypass snap grid while placing, moving, resizing or slicing"),
+                ("Channel rack", "Drag steps to paint · Shift+drag selects steps · right-drag clears · right-click LED to solo · Graph for velocity"),
+                ("Piano roll", "Draw / Paint / Slice / Mute / Select · chord stamp · scale highlight & lock · right-drag velocity ramp"),
+                ("Playlist", "Draw / Slice / Mute / Select · right-drag ruler for loop region · double-click track to rename · ▾ make unique"),
+                ("Mixer", "10 slot-ordered FX slots with per-slot bypass LED & mix knob · 3-band EQ, clipper, chorus, comp, stereo sep"),
                 ("Knobs", "Drag up/down · Shift = fine · double click = reset"),
-            ] {
+            ]);
+            for (k, v) in rows {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(k).color(col::ACCENT).monospace());
                     ui.label(v);
@@ -970,6 +1639,18 @@ impl eframe::App for App {
         if self.show_help {
             self.help(ctx);
         }
+        if self.show_open {
+            self.open_window(ctx);
+        }
+        if FILE_ACCESS && self.show_export {
+            self.export_window(ctx);
+        }
+        if self.pending_recovery.is_some() && !self.recovery_hidden {
+            self.recovery_window(ctx);
+        }
+        if self.pending_switch.is_some() {
+            self.switch_window(ctx);
+        }
         // keep pattern data sized to channels
         let n = self.project.channels.len();
         for p in &mut self.project.patterns {
@@ -987,6 +1668,7 @@ impl eframe::App for App {
         if shape != self.sel_shape {
             self.sel_shape = shape;
             self.note_sel.clear();
+            self.rack_sel = None;
         }
         if let Some(t) = self.clipboard_text.take() {
             // the paste shortcut only arrives when the system clipboard holds text
@@ -996,6 +1678,12 @@ impl eframe::App for App {
         let busy = ctx.input(|i| i.pointer.any_down() || arrows.iter().any(|k| i.key_down(*k))) || ctx.memory(|m| m.focused().is_some());
         if !busy {
             self.history.settle(&self.project);
+        }
+        // autosave once a minute, when the project differs from what is already persisted
+        let now = ctx.input(|i| i.time);
+        if self.screenshot.is_none() && autosave_due(now, self.next_autosave) {
+            self.next_autosave = now + AUTOSAVE_INTERVAL_SECS;
+            self.autosave_tick();
         }
         self.push_to_engine();
         if self.playing || self.screenshot.is_some() {
@@ -1007,7 +1695,15 @@ impl eframe::App for App {
     }
 }
 
-fn transport_button(ui: &mut egui::Ui, icon: &str, active: bool, c: Color32) -> egui::Response {
+#[derive(Clone, Copy)]
+enum TransportIcon {
+    Play,
+    Pause,
+    Stop,
+    Record,
+}
+
+fn transport_icon(ui: &mut egui::Ui, icon: TransportIcon, active: bool, c: Color32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
     let p = ui.painter();
     p.rect_filled(
@@ -1022,8 +1718,44 @@ fn transport_button(ui: &mut egui::Ui, icon: &str, active: bool, c: Color32) -> 
         },
     );
     p.rect_stroke(r, 4.0, Stroke::new(1.0_f32, if active { c } else { col::GRID }), egui::StrokeKind::Inside);
-    p.text(r.center(), Align2::CENTER_CENTER, icon, FontId::proportional(16.0), c);
+    let mid = r.center();
+    match icon {
+        TransportIcon::Play => {
+            p.add(egui::Shape::convex_polygon(vec![egui::pos2(mid.x - 5.0, mid.y - 7.0), egui::pos2(mid.x + 7.0, mid.y), egui::pos2(mid.x - 5.0, mid.y + 7.0)], c, Stroke::NONE));
+        }
+        TransportIcon::Pause => {
+            p.rect_filled(egui::Rect::from_center_size(egui::pos2(mid.x - 4.0, mid.y), vec2(4.0, 13.0)), 1.0, c);
+            p.rect_filled(egui::Rect::from_center_size(egui::pos2(mid.x + 4.0, mid.y), vec2(4.0, 13.0)), 1.0, c);
+        }
+        TransportIcon::Stop => {
+            p.rect_filled(egui::Rect::from_center_size(mid, vec2(12.0, 12.0)), 1.5, c);
+        }
+        TransportIcon::Record => {
+            p.circle_filled(mid, 6.0, c);
+        }
+    }
     resp
+}
+
+/// Saving, opening and exporting use the file system, which only the desktop app has. The browser
+/// build hides those actions and their shortcuts.
+const FILE_ACCESS: bool = cfg!(not(target_arch = "wasm32"));
+
+/// Whether a key press may start a note: no Alt, Ctrl or ⌘ (those keys are shortcuts).
+fn plays_note(m: egui::Modifiers) -> bool {
+    !(m.alt || m.ctrl || m.command || m.mac_cmd)
+}
+
+/// The piano-roll tool bound to Alt+letter. Bare letters are the computer-keyboard piano.
+fn piano_tool_for_key(k: Key) -> Option<PianoTool> {
+    Some(match k {
+        Key::D => PianoTool::Draw,
+        Key::P => PianoTool::Paint,
+        Key::C => PianoTool::Slice,
+        Key::T => PianoTool::Mute,
+        Key::E => PianoTool::Select,
+        _ => return None,
+    })
 }
 
 fn qwerty_semitone(k: Key) -> Option<i32> {

@@ -12,6 +12,7 @@ mod model;
 mod piano;
 mod playlist;
 mod rack;
+mod store;
 mod synth;
 mod widgets;
 
@@ -62,7 +63,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(path) = export {
-        match engine::export_wav(&model::Project::demo(), &path) {
+        match engine::export_wav_with(&model::Project::demo(), &path, &engine::ExportOptions::default()) {
             Ok(info) => println!("exported {:.1} s to {} (measures as {:?} BPM)", info.seconds, path.display(), info.measured_bpm),
             Err(e) => eprintln!("export failed: {e}"),
         }

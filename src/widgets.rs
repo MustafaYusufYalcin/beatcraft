@@ -57,8 +57,8 @@ pub fn knob(ui: &mut Ui, value: &mut f32, min: f32, max: f32, default: f32, size
     let p = ui.painter();
     let c = rect.center();
     let r = size * 0.5 - 1.5;
-    p.circle_filled(c, r, col::DARK);
-    p.circle_stroke(c, r, Stroke::new(1.0_f32, col::GRID_BAR));
+    p.circle_filled(c, r, if resp.hovered() || resp.dragged() { col::PANEL_HI } else { col::DARK });
+    p.circle_stroke(c, r, Stroke::new(1.0_f32, if resp.hovered() || resp.dragged() { color } else { col::GRID_BAR }));
     let t = (*value - min) / (max - min);
     let a0 = std::f32::consts::PI * 0.75;
     let sweep = std::f32::consts::PI * 1.5;
@@ -153,10 +153,16 @@ pub fn fader(ui: &mut Ui, value: &mut f32, default: f32, rect: Rect) -> bool {
     let p = ui.painter();
     let track = Rect::from_center_size(rect.center(), vec2(4.0, rect.height() - 10.0));
     p.rect_filled(track, 2.0, col::DARKER);
-    // unity mark
+    // subtle dB tick marks along the fader travel
     let y_of = |v: f32| track.bottom() - v * track.height();
+    for mark in [0.2f32, 0.4, 0.6, 1.0] {
+        let my = y_of(mark);
+        p.line_segment([pos2(rect.left() + 3.0, my), pos2(track.left() - 1.5, my)], Stroke::new(1.0_f32, col::GRID));
+        p.line_segment([pos2(track.right() + 1.5, my), pos2(rect.right() - 3.0, my)], Stroke::new(1.0_f32, col::GRID));
+    }
+    // unity (0 dB) mark
     let uy = y_of(default);
-    p.line_segment([pos2(rect.left() + 2.0, uy), pos2(rect.right() - 2.0, uy)], Stroke::new(1.0_f32, col::DIM));
+    p.line_segment([pos2(rect.left() + 2.0, uy), pos2(rect.right() - 2.0, uy)], Stroke::new(1.0_f32, col::ACCENT));
     let y = y_of(*value);
     let cap = Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 4.0, 11.0));
     p.rect_filled(cap, 2.0, Color32::from_rgb(0x9a, 0xa6, 0xac));
@@ -165,14 +171,17 @@ pub fn fader(ui: &mut Ui, value: &mut f32, default: f32, rect: Rect) -> bool {
     changed
 }
 
-/// Stereo peak meter.
-pub fn meter(ui: &Ui, rect: Rect, peaks: [f32; 2]) {
+/// Stereo peak meter with peak-hold ticks.
+pub fn meter_with_hold(ui: &Ui, rect: Rect, peaks: [f32; 2], hold: [f32; 2]) {
     let p = ui.painter();
     p.rect_filled(rect, 1.0, col::DARKER);
     let w = (rect.width() - 1.0) / 2.0;
-    for (i, pk) in peaks.iter().enumerate() {
+    let db_to_t = |pk: f32| {
         let db = 20.0 * pk.max(1e-5).log10();
-        let t = ((db + 48.0) / 54.0).clamp(0.0, 1.0);
+        (((db + 48.0) / 54.0).clamp(0.0, 1.0), db)
+    };
+    for i in 0..2 {
+        let (t, db) = db_to_t(peaks[i]);
         let x = rect.left() + i as f32 * (w + 1.0);
         let h = rect.height() * t;
         let r = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + w, rect.bottom()));
@@ -183,7 +192,48 @@ pub fn meter(ui: &Ui, rect: Rect, peaks: [f32; 2]) {
         } else {
             col::GREEN
         };
-        p.rect_filled(r, 0.0, c);
+        if h > 0.5 {
+            p.rect_filled(r, 0.0, c);
+        }
+        if hold[i] > 0.002 {
+            let (ht, hdb) = db_to_t(hold[i]);
+            let hy = (rect.bottom() - rect.height() * ht).clamp(rect.top() + 1.0, rect.bottom() - 1.0);
+            let hc = if hdb > -0.5 { col::RED } else { Color32::from_rgb(0xe6, 0xee, 0xf2) };
+            p.line_segment([pos2(x, hy), pos2(x + w, hy)], Stroke::new(1.5_f32, hc));
+        }
+    }
+}
+
+/// Horizontal stereo peak meter for the transport bar.
+pub fn meter_horiz(ui: &Ui, rect: Rect, peaks: [f32; 2], hold: [f32; 2]) {
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, col::LCD);
+    let inner = rect.shrink(2.0);
+    let h = (inner.height() - 2.0) / 2.0;
+    let db_to_t = |pk: f32| {
+        let db = 20.0 * pk.max(1e-5).log10();
+        (((db + 48.0) / 54.0).clamp(0.0, 1.0), db)
+    };
+    for i in 0..2 {
+        let (t, db) = db_to_t(peaks[i]);
+        let y = inner.top() + i as f32 * (h + 2.0);
+        let w = inner.width() * t;
+        let c = if db > -0.5 {
+            col::RED
+        } else if db > -9.0 {
+            Color32::from_rgb(0xe8, 0xc8, 0x4a)
+        } else {
+            col::GREEN
+        };
+        if w > 0.5 {
+            p.rect_filled(Rect::from_min_size(pos2(inner.left(), y), vec2(w, h)), 1.0, c);
+        }
+        if hold[i] > 0.002 {
+            let (ht, hdb) = db_to_t(hold[i]);
+            let hx = inner.left() + inner.width() * ht;
+            let hc = if hdb > -0.5 { col::RED } else { Color32::from_rgb(0xe6, 0xee, 0xf2) };
+            p.line_segment([pos2(hx, y), pos2(hx, y + h)], Stroke::new(1.5_f32, hc));
+        }
     }
 }
 

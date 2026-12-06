@@ -40,6 +40,12 @@ pub fn channel_gain(v: f32) -> f32 {
 pub fn snap_swing(v: f32) -> f32 {
     (v.clamp(0.0, 1.0) * 100.0).round() / 100.0
 }
+/// The count-in lengths the app offers, in bars. 0 means no count-in.
+pub const COUNT_IN_BARS: [u8; 4] = [0, 1, 2, 4];
+/// Keeps a count-in length on the offered list: the longest one not above `bars`.
+pub fn snap_count_in(bars: u8) -> u8 {
+    COUNT_IN_BARS.iter().copied().filter(|&b| b <= bars).max().unwrap_or(0)
+}
 pub const MIXER_INSERTS: usize = 125;
 pub const MIXER_TRACKS: usize = MIXER_INSERTS + 2; // master + inserts + current
 pub const FX_SLOTS: usize = 10;
@@ -75,14 +81,16 @@ pub enum InstKind {
     OpenHat,
     Tom,
     Bass,
+    Sub808,
     Lead,
     Pad,
     Pluck,
     Keys,
+    Bell,
 }
 
 impl InstKind {
-    pub const ALL: [InstKind; 11] = [
+    pub const ALL: [InstKind; 13] = [
         InstKind::Kick,
         InstKind::Snare,
         InstKind::Clap,
@@ -90,10 +98,12 @@ impl InstKind {
         InstKind::OpenHat,
         InstKind::Tom,
         InstKind::Bass,
+        InstKind::Sub808,
         InstKind::Lead,
         InstKind::Pad,
         InstKind::Pluck,
         InstKind::Keys,
+        InstKind::Bell,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -104,10 +114,12 @@ impl InstKind {
             InstKind::OpenHat => "Open hat",
             InstKind::Tom => "Tom",
             InstKind::Bass => "Sub bass",
+            InstKind::Sub808 => "808 bass",
             InstKind::Lead => "Saw lead",
             InstKind::Pad => "Warm pad",
             InstKind::Pluck => "Pluck",
             InstKind::Keys => "E-keys",
+            InstKind::Bell => "FM bell",
         }
     }
     pub fn is_drum(self) -> bool {
@@ -122,6 +134,15 @@ impl InstKind {
                 p.sustain = 0.8;
                 p.release = 0.08;
                 p.cutoff = 0.35;
+            }
+            InstKind::Sub808 => {
+                p.attack = 0.002;
+                p.decay = 0.95;
+                p.sustain = 0.2;
+                p.release = 0.14;
+                p.cutoff = 0.45;
+                p.reso = 0.08;
+                p.tone = 0.45;
             }
             InstKind::Lead => {
                 p.attack = 0.005;
@@ -152,6 +173,14 @@ impl InstKind {
                 p.sustain = 0.25;
                 p.release = 0.35;
                 p.cutoff = 0.8;
+            }
+            InstKind::Bell => {
+                p.attack = 0.001;
+                p.decay = 1.4;
+                p.sustain = 0.05;
+                p.release = 0.7;
+                p.cutoff = 0.95;
+                p.tone = 0.55;
             }
             _ => {}
         }
@@ -184,6 +213,8 @@ pub struct Channel {
     pub pan: f32,
     pub pitch: f32, // semitones
     pub mute: bool,
+    #[serde(default)]
+    pub solo: bool,
     pub insert: usize, // 0 = master, 1..=125 inserts
     pub color: [u8; 3],
     pub params: SynthParams,
@@ -198,6 +229,7 @@ impl Channel {
             pan: CHANNEL_DEFAULT_PAN,
             pitch: 0.0,
             mute: false,
+            solo: false,
             insert,
             color: default_color(kind),
             params: kind.default_params(),
@@ -213,10 +245,12 @@ fn default_color(kind: InstKind) -> [u8; 3] {
         InstKind::HiHat | InstKind::OpenHat => [150, 210, 110],
         InstKind::Tom => [210, 140, 200],
         InstKind::Bass => [90, 170, 235],
+        InstKind::Sub808 => [230, 95, 130],
         InstKind::Lead => [120, 140, 240],
         InstKind::Pad => [170, 120, 230],
         InstKind::Pluck => [90, 210, 200],
         InstKind::Keys => [220, 110, 160],
+        InstKind::Bell => [130, 215, 245],
     }
 }
 
@@ -226,6 +260,8 @@ pub struct Note {
     pub start: u32, // ticks
     pub len: u32,   // ticks
     pub vel: f32,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -283,6 +319,149 @@ pub struct Clip {
     pub pattern: usize,
     pub start: u32, // ticks
     pub len: u32,   // ticks
+    #[serde(default)]
+    pub offset: u32, // ticks into pattern
+    #[serde(default)]
+    pub muted: bool,
+}
+
+fn default_slot_enabled() -> Vec<bool> {
+    vec![true; FX_SLOTS]
+}
+
+fn default_slot_mix() -> Vec<f32> {
+    vec![1.0; FX_SLOTS]
+}
+
+fn default_drive() -> f32 {
+    0.35
+}
+
+fn default_chorus() -> f32 {
+    0.35
+}
+
+fn default_filter_reso() -> f32 {
+    0.12
+}
+
+fn default_delay_feedback() -> f32 {
+    0.45
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterMode {
+    #[default]
+    LowPass,
+    HighPass,
+    BandPass,
+}
+
+impl FilterMode {
+    pub const ALL: [FilterMode; 3] = [FilterMode::LowPass, FilterMode::HighPass, FilterMode::BandPass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterMode::LowPass => "LP",
+            FilterMode::HighPass => "HP",
+            FilterMode::BandPass => "BP",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DelaySync {
+    Eighth,
+    #[default]
+    DottedEighth,
+    Quarter,
+    Half,
+}
+
+impl DelaySync {
+    pub const ALL: [DelaySync; 4] = [DelaySync::Eighth, DelaySync::DottedEighth, DelaySync::Quarter, DelaySync::Half];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DelaySync::Eighth => "1/8",
+            DelaySync::DottedEighth => "3/16",
+            DelaySync::Quarter => "1/4",
+            DelaySync::Half => "1/2",
+        }
+    }
+
+    pub fn beats(self) -> f32 {
+        match self {
+            DelaySync::Eighth => 0.5,
+            DelaySync::DottedEighth => 0.75,
+            DelaySync::Quarter => 1.0,
+            DelaySync::Half => 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutomationTarget {
+    MasterVolume,
+    MixerVolume(usize),
+    MixerCutoff(usize),
+    MixerDelay(usize),
+    MixerReverb(usize),
+    ChannelVolume(usize),
+}
+
+impl AutomationTarget {
+    pub fn label(self, p: &Project) -> String {
+        match self {
+            AutomationTarget::MasterVolume => "Master volume".into(),
+            AutomationTarget::MixerVolume(i) => format!("{} volume", p.mixer.get(i).map(|m| m.name.as_str()).unwrap_or("Insert")),
+            AutomationTarget::MixerCutoff(i) => format!("{} filter", p.mixer.get(i).map(|m| m.name.as_str()).unwrap_or("Insert")),
+            AutomationTarget::MixerDelay(i) => format!("{} delay", p.mixer.get(i).map(|m| m.name.as_str()).unwrap_or("Insert")),
+            AutomationTarget::MixerReverb(i) => format!("{} reverb", p.mixer.get(i).map(|m| m.name.as_str()).unwrap_or("Insert")),
+            AutomationTarget::ChannelVolume(i) => format!("{} level", p.channels.get(i).map(|c| c.name.as_str()).unwrap_or("Channel")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutoPoint {
+    pub tick: u32,
+    pub value: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutomationLane {
+    pub name: String,
+    pub target: AutomationTarget,
+    pub color: [u8; 3],
+    pub points: Vec<AutoPoint>,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+impl AutomationLane {
+    pub fn value_at(&self, tick: f64) -> Option<f32> {
+        if self.muted || self.points.is_empty() {
+            return None;
+        }
+        if tick <= self.points[0].tick as f64 {
+            return Some(self.points[0].value);
+        }
+        let last = self.points[self.points.len() - 1];
+        if tick >= last.tick as f64 {
+            return Some(last.value);
+        }
+        for w in self.points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if tick >= a.tick as f64 && tick <= b.tick as f64 {
+                let span = (b.tick as f64 - a.tick as f64).max(1.0);
+                let frac = ((tick - a.tick as f64) / span) as f32;
+                return Some((a.value + (b.value - a.value) * frac).clamp(0.0, 1.0));
+            }
+        }
+        Some(last.value)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -296,22 +475,114 @@ pub struct Insert {
     pub delay: f32,   // wet 0..1
     pub reverb: f32,  // wet 0..1
     pub slots: Vec<Option<FxKind>>,
+    #[serde(default = "default_slot_enabled")]
+    pub slot_enabled: Vec<bool>,
+    #[serde(default = "default_slot_mix")]
+    pub slot_mix: Vec<f32>,
+    #[serde(default)]
+    pub stereo_sep: f32, // -1 (mono) .. 0 (normal) .. +1 (wide)
+    #[serde(default)]
+    pub eq_low: f32, // -12..+12 dB
+    #[serde(default)]
+    pub eq_mid: f32, // -12..+12 dB
+    #[serde(default)]
+    pub eq_high: f32, // -12..+12 dB
+    #[serde(default = "default_drive")]
+    pub drive: f32, // 0..1
+    #[serde(default = "default_chorus")]
+    pub chorus: f32, // 0..1
+    /// Compressor settings. `None` only while an old project is being read; `sanitize` fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressor: Option<Compressor>,
+    /// The single compressor amount (0..1) that older projects saved. It is read and never written;
+    /// `sanitize` turns it into `compressor` when the settings are missing.
+    #[serde(default, rename = "comp", skip_serializing)]
+    pub legacy_comp: Option<f32>,
+    #[serde(default)]
+    pub filter_mode: FilterMode,
+    #[serde(default = "default_filter_reso")]
+    pub filter_reso: f32, // 0..0.9
+    #[serde(default)]
+    pub delay_sync: DelaySync,
+    #[serde(default = "default_delay_feedback")]
+    pub delay_feedback: f32, // 0..0.88
+    #[serde(default)]
+    pub route_to: usize, // 0 = Master, 1..=MIXER_INSERTS = bus insert
+    #[serde(default)]
+    pub send_to: Option<usize>, // optional parallel Aux Send insert
+    #[serde(default)]
+    pub send_amount: f32, // 0..1
+}
+
+/// Settings of the compressor effect on one insert: a feed-forward compressor with a hard knee.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Compressor {
+    pub threshold_db: f32, // -60..0 dB
+    pub ratio: f32,        // 1..20, where 1 does nothing
+    pub attack_ms: f32,    // 0.1..200 ms
+    pub release_ms: f32,   // 5..1000 ms
+    pub makeup_db: f32,    // 0..24 dB
+}
+
+impl Default for Compressor {
+    fn default() -> Self {
+        Self { threshold_db: -18.0, ratio: 4.0, attack_ms: 5.0, release_ms: 100.0, makeup_db: 0.0 }
+    }
+}
+
+impl Compressor {
+    pub const THRESHOLD_DB: (f32, f32) = (-60.0, 0.0);
+    pub const RATIO: (f32, f32) = (1.0, 20.0);
+    pub const ATTACK_MS: (f32, f32) = (0.1, 200.0);
+    pub const RELEASE_MS: (f32, f32) = (5.0, 1000.0);
+    pub const MAKEUP_DB: (f32, f32) = (0.0, 24.0);
+
+    /// Settings for an old single amount (0..1). The threshold, ratio and makeup gain follow the
+    /// curve the amount used to drive, converted to dB; the attack and release are the old 5 ms and 90 ms.
+    pub fn from_legacy_amount(amount: f32) -> Self {
+        let a = amount.clamp(0.0, 1.0);
+        Self { threshold_db: 20.0 * (0.55 - a * 0.42).log10(), ratio: 1.0 + a * 5.0, attack_ms: 5.0, release_ms: 90.0, makeup_db: 20.0 * (1.0 + a * 0.45).log10() }
+    }
+
+    /// Clamp every setting to its range. A value that is not a finite number takes the default.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let fit = |v: f32, (lo, hi): (f32, f32), def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        Self {
+            threshold_db: fit(self.threshold_db, Self::THRESHOLD_DB, d.threshold_db),
+            ratio: fit(self.ratio, Self::RATIO, d.ratio),
+            attack_ms: fit(self.attack_ms, Self::ATTACK_MS, d.attack_ms),
+            release_ms: fit(self.release_ms, Self::RELEASE_MS, d.release_ms),
+            makeup_db: fit(self.makeup_db, Self::MAKEUP_DB, d.makeup_db),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FxKind {
+    Eq,
     Filter,
+    Drive,
+    Chorus,
     Delay,
     Reverb,
+    Compressor,
     Limiter,
 }
 
 impl FxKind {
+    pub const ALL: [FxKind; 8] = [FxKind::Eq, FxKind::Filter, FxKind::Drive, FxKind::Chorus, FxKind::Delay, FxKind::Reverb, FxKind::Compressor, FxKind::Limiter];
+
     pub fn label(self) -> &'static str {
         match self {
+            FxKind::Eq => "3-band EQ",
             FxKind::Filter => "Low-pass filter",
+            FxKind::Drive => "Soft clipper",
+            FxKind::Chorus => "Stereo chorus",
             FxKind::Delay => "Echo delay",
             FxKind::Reverb => "Room reverb",
+            FxKind::Compressor => "Compressor",
             FxKind::Limiter => "Soft limiter",
         }
     }
@@ -330,7 +601,44 @@ impl Insert {
         if index == 0 {
             slots[0] = Some(FxKind::Limiter);
         }
-        Self { name, volume: FADER_UNITY, pan: 0.0, mute: false, solo: false, lowpass: 1.0, delay: 0.0, reverb: 0.0, slots }
+        Self {
+            name,
+            volume: FADER_UNITY,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            lowpass: 1.0,
+            delay: 0.0,
+            reverb: 0.0,
+            slots,
+            slot_enabled: default_slot_enabled(),
+            slot_mix: default_slot_mix(),
+            stereo_sep: 0.0,
+            eq_low: 0.0,
+            eq_mid: 0.0,
+            eq_high: 0.0,
+            drive: default_drive(),
+            chorus: default_chorus(),
+            compressor: Some(Compressor::default()),
+            legacy_comp: None,
+            filter_mode: FilterMode::LowPass,
+            filter_reso: default_filter_reso(),
+            delay_sync: DelaySync::DottedEighth,
+            delay_feedback: default_delay_feedback(),
+            route_to: 0,
+            send_to: None,
+            send_amount: 0.0,
+        }
+    }
+
+    /// Returns the wet/dry mix (0..1) if an enabled slot holds `kind`, else `None`.
+    pub fn fx_mix(&self, kind: FxKind) -> Option<f32> {
+        for (i, slot) in self.slots.iter().enumerate() {
+            if *slot == Some(kind) && self.slot_enabled.get(i).copied().unwrap_or(true) {
+                return Some(self.slot_mix.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0));
+            }
+        }
+        None
     }
 }
 
@@ -345,7 +653,21 @@ pub struct Project {
     pub patterns: Vec<Pattern>,
     pub clips: Vec<Clip>,
     pub track_names: Vec<String>,
+    #[serde(default)]
+    pub track_mutes: Vec<bool>,
+    #[serde(default)]
+    pub track_solos: Vec<bool>,
+    #[serde(default)]
+    pub loop_range: Option<(u32, u32)>,
+    #[serde(default)]
+    pub automations: Vec<AutomationLane>,
     pub mixer: Vec<Insert>,
+    /// Whether live playback clicks on every beat (the MET button).
+    #[serde(default)]
+    pub metronome: bool,
+    /// Bars of clicks before live playback starts: 0, 1, 2 or 4 (see [`COUNT_IN_BARS`]).
+    #[serde(default)]
+    pub count_in_bars: u8,
 }
 
 impl Project {
@@ -360,7 +682,13 @@ impl Project {
             patterns: Vec::new(),
             clips: Vec::new(),
             track_names: (1..=PLAYLIST_TRACKS).map(|i| format!("Track {}", i)).collect(),
+            track_mutes: vec![false; PLAYLIST_TRACKS],
+            track_solos: vec![false; PLAYLIST_TRACKS],
+            loop_range: None,
+            automations: Vec::new(),
             mixer: (0..MIXER_TRACKS).map(Insert::new).collect(),
+            metronome: false,
+            count_in_bars: 0,
         };
         // Four drum channels to start from.
         for k in [InstKind::Kick, InstKind::Clap, InstKind::HiHat, InstKind::Snare] {
@@ -370,6 +698,17 @@ impl Project {
         p
     }
 
+    /// The transport settings (metronome and count-in). They are saved with the project, but they
+    /// are not edits: undo and redo leave them alone.
+    pub fn transport(&self) -> (bool, u8) {
+        (self.metronome, self.count_in_bars)
+    }
+
+    pub fn set_transport(&mut self, (metronome, count_in_bars): (bool, u8)) {
+        self.metronome = metronome;
+        self.count_in_bars = count_in_bars;
+    }
+
     /// Make a deserialized project safe for the engine, the UI and the commands.
     pub fn sanitize(&mut self) {
         self.tempo = if self.tempo.is_finite() { self.tempo } else { DEFAULT_TEMPO };
@@ -377,6 +716,7 @@ impl Project {
         self.swing = snap_swing(if self.swing.is_finite() { self.swing } else { 0.0 });
         self.master_volume = if self.master_volume.is_finite() { self.master_volume.clamp(0.0, 1.0) } else { FADER_UNITY };
         self.master_pitch = if self.master_pitch.is_finite() { self.master_pitch.clamp(-12.0, 12.0) } else { 0.0 };
+        self.count_in_bars = snap_count_in(self.count_in_bars);
 
         self.mixer.truncate(MIXER_TRACKS);
         for i in self.mixer.len()..MIXER_TRACKS {
@@ -385,18 +725,61 @@ impl Project {
         for (i, ins) in self.mixer.iter_mut().enumerate() {
             let d = Insert::new(i);
             ins.slots.resize(FX_SLOTS, None);
+            ins.slot_enabled.resize(FX_SLOTS, true);
+            ins.slot_mix.resize(FX_SLOTS, 1.0);
+            for m in &mut ins.slot_mix {
+                *m = if m.is_finite() { m.clamp(0.0, 1.0) } else { 1.0 };
+            }
             let unit = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
             ins.volume = unit(ins.volume, d.volume);
             ins.lowpass = unit(ins.lowpass, d.lowpass);
             ins.delay = unit(ins.delay, d.delay);
             ins.reverb = unit(ins.reverb, d.reverb);
+            ins.drive = unit(ins.drive, d.drive);
+            ins.chorus = unit(ins.chorus, d.chorus);
+            // Older projects hold one amount instead of the settings; derive the settings from it once.
+            let legacy_amount = ins.legacy_comp.take().unwrap_or(0.4);
+            ins.compressor = Some(match ins.compressor {
+                Some(c) => c.sanitized(),
+                None => Compressor::from_legacy_amount(unit(legacy_amount, 0.4)),
+            });
             ins.pan = if ins.pan.is_finite() { ins.pan.clamp(-1.0, 1.0) } else { d.pan };
+            ins.stereo_sep = if ins.stereo_sep.is_finite() { ins.stereo_sep.clamp(-1.0, 1.0) } else { 0.0 };
+            let eq = |v: f32| if v.is_finite() { v.clamp(-12.0, 12.0) } else { 0.0 };
+            ins.eq_low = eq(ins.eq_low);
+            ins.eq_mid = eq(ins.eq_mid);
+            ins.eq_high = eq(ins.eq_high);
+            ins.filter_reso = if ins.filter_reso.is_finite() { ins.filter_reso.clamp(0.0, 0.9) } else { default_filter_reso() };
+            ins.delay_feedback = if ins.delay_feedback.is_finite() { ins.delay_feedback.clamp(0.0, 0.88) } else { default_delay_feedback() };
+            ins.send_amount = unit(ins.send_amount, 0.0);
+            if i == 0 || i == MIXER_TRACKS - 1 || ins.route_to > MIXER_INSERTS || ins.route_to == i {
+                ins.route_to = 0;
+            }
+            ins.send_to = ins.send_to.filter(|&dst| i > 0 && i <= MIXER_INSERTS && dst > 0 && dst <= MIXER_INSERTS && dst != i);
+        }
+        // Break any bus loops, through OUT and SEND links alike, so mixer processing is always acyclic.
+        // Each link that would close a loop is dropped; links are only ever removed, so one pass is enough.
+        for i in 1..=MIXER_INSERTS {
+            if self.mixer[i].send_to.is_some_and(|dst| link_closes_loop(&self.mixer, i, dst)) {
+                self.mixer[i].send_to = None;
+            }
+            let out = self.mixer[i].route_to;
+            if out != 0 && link_closes_loop(&self.mixer, i, out) {
+                self.mixer[i].route_to = 0;
+            }
         }
 
         self.track_names.truncate(PLAYLIST_TRACKS);
         for i in self.track_names.len()..PLAYLIST_TRACKS {
             self.track_names.push(format!("Track {}", i + 1));
         }
+        self.track_mutes.resize(PLAYLIST_TRACKS, false);
+        self.track_solos.resize(PLAYLIST_TRACKS, false);
+        self.loop_range = self.loop_range.and_then(|(a, b)| {
+            let a = a.min(MAX_TICKS);
+            let b = b.min(MAX_TICKS);
+            (a < b).then_some((a, b))
+        });
 
         if self.channels.is_empty() {
             self.add_channel(InstKind::Kick);
@@ -442,6 +825,22 @@ impl Project {
         self.clips.retain(|c| c.pattern < patterns && c.track < PLAYLIST_TRACKS && c.start < MAX_TICKS);
         for c in &mut self.clips {
             c.len = c.len.clamp(1, MAX_TICKS - c.start);
+            let plen = self.patterns[c.pattern].length_ticks().max(1);
+            c.offset %= plen;
+        }
+
+        let nch = self.channels.len();
+        self.automations.retain(|lane| match lane.target {
+            AutomationTarget::MasterVolume => true,
+            AutomationTarget::MixerVolume(i) | AutomationTarget::MixerCutoff(i) | AutomationTarget::MixerDelay(i) | AutomationTarget::MixerReverb(i) => i < MIXER_TRACKS,
+            AutomationTarget::ChannelVolume(c) => c < nch,
+        });
+        for lane in &mut self.automations {
+            for pt in &mut lane.points {
+                pt.tick = pt.tick.min(MAX_TICKS);
+                pt.value = if pt.value.is_finite() { pt.value.clamp(0.0, 1.0) } else { 0.5 };
+            }
+            lane.points.sort_by_key(|pt| pt.tick);
         }
     }
 
@@ -481,6 +880,39 @@ impl Project {
         }
     }
 
+    /// Clones a channel's instrument and settings without its notes or steps.
+    pub fn clone_channel(&mut self, idx: usize) -> Option<usize> {
+        let mut ch = self.channels.get(idx)?.clone();
+        ch.name = format!("{} copy", ch.name);
+        ch.solo = false;
+        let pos = idx + 1;
+        self.channels.insert(pos, ch);
+        for p in &mut self.patterns {
+            let mut cp = ChannelPattern::default();
+            cp.steps.resize(p.steps, 0.0);
+            if pos <= p.data.len() {
+                p.data.insert(pos, cp);
+            } else {
+                p.data.push(cp);
+            }
+        }
+        Some(pos)
+    }
+
+    /// Moves a channel from `from` to `to`, keeping every pattern's channel rows aligned.
+    pub fn move_channel(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.channels.len() || to >= self.channels.len() {
+            return;
+        }
+        let ch = self.channels.remove(from);
+        self.channels.insert(to, ch);
+        for p in &mut self.patterns {
+            p.ensure_channels(self.channels.len());
+            let row = p.data.remove(from);
+            p.data.insert(to, row);
+        }
+    }
+
     pub fn add_pattern(&mut self) -> usize {
         // Pattern indexes go up to MAX_PATTERNS.
         if self.patterns.len() >= MAX_PATTERNS {
@@ -489,6 +921,41 @@ impl Project {
         let i = self.patterns.len();
         self.patterns.push(Pattern::new(i, self.channels.len()));
         i
+    }
+
+    pub fn clone_pattern(&mut self, idx: usize) -> Option<usize> {
+        if self.patterns.len() >= MAX_PATTERNS {
+            return None;
+        }
+        let mut p = self.patterns.get(idx)?.clone();
+        p.name = format!("{} copy", p.name);
+        let hues: [[u8; 3]; 6] = [[96, 150, 200], [120, 186, 106], [200, 128, 96], [176, 112, 196], [200, 170, 80], [90, 180, 180]];
+        p.color = hues[self.patterns.len() % hues.len()];
+        self.patterns.push(p);
+        Some(self.patterns.len() - 1)
+    }
+
+    /// Removes pattern `idx` (keeping at least one), dropping its clips and reindexing later patterns.
+    pub fn remove_pattern(&mut self, idx: usize) -> bool {
+        if idx >= self.patterns.len() || self.patterns.len() <= 1 {
+            return false;
+        }
+        self.patterns.remove(idx);
+        self.clips.retain(|c| c.pattern != idx);
+        for c in &mut self.clips {
+            if c.pattern > idx {
+                c.pattern -= 1;
+            }
+        }
+        true
+    }
+
+    /// Clones the clip's pattern and points this clip to the new copy.
+    pub fn make_clip_unique(&mut self, clip_idx: usize) -> Option<usize> {
+        let pat_idx = self.clips.get(clip_idx)?.pattern;
+        let new_pat = self.clone_pattern(pat_idx)?;
+        self.clips[clip_idx].pattern = new_pat;
+        Some(new_pat)
     }
 
     pub fn song_length_ticks(&self) -> u32 {
@@ -518,6 +985,24 @@ impl Project {
         p.mixer[p.channels[pad].insert].slots[0] = Some(FxKind::Reverb);
         p.mixer[p.channels[1].insert].reverb = 0.15;
         p.mixer[p.channels[1].insert].slots[0] = Some(FxKind::Reverb);
+        let bass_ins = p.channels[bass].insert;
+        p.mixer[bass_ins].slots[0] = Some(FxKind::Eq);
+        p.mixer[bass_ins].eq_low = 2.5;
+        p.mixer[bass_ins].eq_mid = -1.5;
+        p.mixer[bass_ins].eq_high = 0.5;
+        p.automations.push(AutomationLane {
+            name: "Warm pad reverb".into(),
+            target: AutomationTarget::MixerReverb(p.channels[pad].insert),
+            color: [170, 120, 230],
+            points: vec![
+                AutoPoint { tick: 0, value: 0.25 },
+                AutoPoint { tick: 4 * BAR_TICKS, value: 0.55 },
+                AutoPoint { tick: 10 * BAR_TICKS, value: 0.65 },
+                AutoPoint { tick: 12 * BAR_TICKS, value: 0.35 },
+                AutoPoint { tick: 16 * BAR_TICKS, value: 0.5 },
+            ],
+            muted: false,
+        });
 
         // Pattern 1: drums + bass groove (two bars)
         {
@@ -546,7 +1031,7 @@ impl Project {
             for (i, r) in roots.iter().enumerate() {
                 let base = i as u32 * 8 * STEP_TICKS;
                 for (o, len, oct) in [(0u32, 3u32, 0u8), (3, 1, 0), (4, 2, 12), (6, 2, 0)] {
-                    d.data[bass].notes.push(Note { key: *r + oct, start: base + o * STEP_TICKS, len: len * STEP_TICKS, vel: if oct > 0 { 0.7 } else { 0.95 } });
+                    d.data[bass].notes.push(Note { key: *r + oct, start: base + o * STEP_TICKS, len: len * STEP_TICKS, vel: if oct > 0 { 0.7 } else { 0.95 }, muted: false });
                 }
             }
         }
@@ -560,7 +1045,7 @@ impl Project {
             let chords: [(u32, u32, [u8; 4]); 3] = [(0, 16, [57, 64, 69, 72]), (16, 8, [53, 60, 65, 69]), (24, 8, [55, 62, 67, 71])];
             for (st, len, ch) in chords {
                 for k in ch {
-                    d.data[pad].notes.push(Note { key: k, start: st * STEP_TICKS, len: len * STEP_TICKS, vel: 0.7 });
+                    d.data[pad].notes.push(Note { key: k, start: st * STEP_TICKS, len: len * STEP_TICKS, vel: 0.7, muted: false });
                 }
             }
         }
@@ -574,7 +1059,7 @@ impl Project {
             let mel: [(u32, u8, u32); 12] =
                 [(0, 76, 2), (3, 79, 1), (4, 76, 2), (6, 74, 2), (8, 72, 3), (11, 74, 1), (12, 76, 4), (16, 72, 2), (19, 74, 1), (20, 72, 2), (22, 71, 2), (24, 69, 6)];
             for (s, k, l) in mel {
-                d.data[lead].notes.push(Note { key: k, start: s * STEP_TICKS, len: l * STEP_TICKS, vel: 0.85 });
+                d.data[lead].notes.push(Note { key: k, start: s * STEP_TICKS, len: l * STEP_TICKS, vel: 0.85, muted: false });
             }
         }
         // Arrangement: 16 bars
@@ -583,14 +1068,14 @@ impl Project {
         p.track_names[1] = "Chords".into();
         p.track_names[2] = "Melody".into();
         for b in (2..16u32).step_by(2) {
-            p.clips.push(Clip { track: 0, pattern: 0, start: b * bar, len: 2 * bar });
+            p.clips.push(Clip { track: 0, pattern: 0, start: b * bar, len: 2 * bar, offset: 0, muted: false });
         }
         for b in (0..16u32).step_by(2) {
-            p.clips.push(Clip { track: 1, pattern: pb, start: b * bar, len: 2 * bar });
+            p.clips.push(Clip { track: 1, pattern: pb, start: b * bar, len: 2 * bar, offset: 0, muted: false });
         }
         for b in (4..16u32).step_by(2) {
             if b != 10 {
-                p.clips.push(Clip { track: 2, pattern: pm, start: b * bar, len: 2 * bar });
+                p.clips.push(Clip { track: 2, pattern: pm, start: b * bar, len: 2 * bar, offset: 0, muted: false });
             }
         }
         p
@@ -624,6 +1109,57 @@ pub fn samples_per_tick(rate: f64, tempo: f32) -> f64 {
 
 pub fn ticks_per_second(tempo: f32) -> f64 {
     1.0 / samples_per_tick(1.0, tempo)
+}
+
+/// How often the GUI checks whether the project needs an autosave, in seconds.
+pub const AUTOSAVE_INTERVAL_SECS: f64 = 60.0;
+
+/// True when an OUT or SEND from insert `from` to `to` would close a loop: `to` already reaches `from`
+/// through OUT or SEND links. The mixer cannot process a loop, so the pickers never offer one.
+pub fn link_closes_loop(mixer: &[Insert], from: usize, to: usize) -> bool {
+    let mut seen = vec![false; mixer.len()];
+    let mut stack = vec![to];
+    while let Some(u) = stack.pop() {
+        if u == from {
+            return true;
+        }
+        if u == 0 || u >= mixer.len() || seen[u] {
+            continue;
+        }
+        seen[u] = true;
+        stack.push(mixer[u].route_to);
+        if let Some(s) = mixer[u].send_to {
+            stack.push(s);
+        }
+    }
+    false
+}
+
+/// A fingerprint of the project's saved content. Two projects with the same fingerprint serialise
+/// to the same JSON, so comparing fingerprints tells whether the project changed since it was
+/// last written to disk or to browser storage.
+pub fn project_fingerprint(p: &Project) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let json = serde_json::to_string(p).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    json.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// True when the autosave timer has reached its next tick (`now` and `next_tick` are seconds on the same clock).
+pub fn autosave_due(now: f64, next_tick: f64) -> bool {
+    now >= next_tick
+}
+
+/// The autosave to offer at start, as a parsed project. It is offered only when it is strictly newer
+/// than the last explicit save (or there is no explicit save), and only when it parses: a damaged
+/// autosave is never offered. Times are Unix milliseconds.
+pub fn recovery_offer(autosave: Option<(u64, &str)>, last_save_ms: Option<u64>) -> Option<Project> {
+    let (saved_ms, text) = autosave?;
+    if last_save_ms.is_some_and(|last| saved_ms <= last) {
+        return None;
+    }
+    Project::from_json(text).ok()
 }
 
 #[cfg(test)]
@@ -717,7 +1253,7 @@ pub(crate) mod tests {
         p.steps = 32;
         assert_eq!(p.length_ticks(), 768);
         p.steps = 16;
-        p.data[0].notes.push(Note { key: 60, start: 380, len: 5, vel: 0.8 });
+        p.data[0].notes.push(Note { key: 60, start: 380, len: 5, vel: 0.8, muted: false });
         assert_eq!(p.length_ticks(), 480);
     }
 
@@ -770,6 +1306,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sanitize_breaks_send_loops_as_well_as_out_loops() {
+        let mut p = Project::empty();
+        p.mixer[1].route_to = 2;
+        p.mixer[2].send_to = Some(1); // route 1 -> 2 and send 2 -> 1 is a loop through both kinds of link
+        p.mixer[3].route_to = 4;
+        p.mixer[4].route_to = 3; // a plain OUT loop
+        p.sanitize();
+        for i in 1..=MIXER_INSERTS {
+            for dst in [Some(p.mixer[i].route_to).filter(|&d| d > 0), p.mixer[i].send_to].into_iter().flatten() {
+                assert!(!link_closes_loop(&p.mixer, i, dst), "loop left through {i} -> {dst}");
+            }
+        }
+        assert!(p.mixer[3].route_to == 0 || p.mixer[4].route_to == 0, "the OUT loop 3 <-> 4 is broken");
+    }
+
+    #[test]
+    fn bus_links_that_would_loop_are_refused() {
+        let mut p = Project::empty();
+        p.mixer[1].route_to = 2;
+        assert!(link_closes_loop(&p.mixer, 2, 1), "2 -> 1 closes 1 -> 2");
+        assert!(!link_closes_loop(&p.mixer, 3, 1), "3 -> 1 is fine");
+        assert!(!link_closes_loop(&p.mixer, 1, 0), "every insert may feed master");
+        p.mixer[2].send_to = Some(3);
+        assert!(link_closes_loop(&p.mixer, 3, 1), "3 -> 1 closes 1 -> 2 -> (send) 3");
+        assert!(!link_closes_loop(&p.mixer, 4, 1), "4 -> 1 closes nothing");
+    }
+
+    #[test]
     fn sanitize_leaves_good_projects_alone() {
         for p in [Project::empty(), Project::demo()] {
             let before = serde_json::to_value(&p).unwrap();
@@ -805,7 +1369,7 @@ pub(crate) mod tests {
         assert_eq!(n.key, 127);
         assert!(n.start as u64 + n.len as u64 <= MAX_TICKS as u64);
         assert!(n.len >= 1 && n.vel <= 1.0);
-        assert_eq!(p.clips, vec![Clip { track: 0, pattern: 0, start: 384, len: 384 }]);
+        assert_eq!(p.clips, vec![Clip { track: 0, pattern: 0, start: 384, len: 384, offset: 0, muted: false }]);
     }
 
     #[test]
@@ -852,5 +1416,154 @@ pub(crate) mod tests {
         let a = serde_json::to_string(&Project::demo()).unwrap();
         let b = serde_json::to_string(&Project::from_json(&a).unwrap()).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn projects_saved_before_the_transport_settings_still_load() {
+        let mut v = serde_json::to_value(Project::demo()).unwrap();
+        v.as_object_mut().unwrap().retain(|k, _| k != "metronome" && k != "count_in_bars");
+        let p = Project::from_json(&v.to_string()).unwrap();
+        assert_eq!(p.transport(), (false, 0));
+    }
+
+    #[test]
+    fn count_in_snaps_to_the_offered_lengths() {
+        let snapped: Vec<u8> = [0, 1, 2, 3, 4, 7, 8, 255].iter().map(|&b| snap_count_in(b)).collect();
+        assert_eq!(snapped, vec![0, 1, 2, 2, 4, 4, 4, 4]);
+        let mut p = Project::empty();
+        p.count_in_bars = 3;
+        p.sanitize();
+        assert_eq!(p.count_in_bars, 2);
+    }
+
+    #[test]
+    fn clone_and_move_channel_keep_patterns_aligned() {
+        let mut p = Project::empty();
+        p.patterns[0].data[0].steps[0] = 0.9;
+        let c = p.clone_channel(0).unwrap();
+        assert_eq!(c, 1);
+        assert_eq!(p.channels[1].name, "Kick copy");
+        assert_eq!(p.patterns[0].data.len(), p.channels.len());
+        assert_eq!(p.patterns[0].data[1].steps[0], 0.0, "cloned channel starts without steps");
+        p.move_channel(0, 2);
+        assert_eq!(p.channels[2].name, "Kick");
+        assert_eq!(p.patterns[0].data[2].steps[0], 0.9);
+    }
+
+    #[test]
+    fn pattern_clone_remove_and_make_clip_unique() {
+        let mut p = Project::empty();
+        p.clips.push(Clip { track: 0, pattern: 0, start: 0, len: BAR_TICKS, offset: 0, muted: false });
+        let p1 = p.make_clip_unique(0).unwrap();
+        assert_eq!(p1, 1);
+        assert_eq!(p.clips[0].pattern, 1);
+        assert!(p.remove_pattern(0));
+        assert_eq!(p.patterns.len(), 1);
+        assert_eq!(p.clips[0].pattern, 0, "later clip pattern index shifts down");
+        assert!(!p.remove_pattern(0), "keeps the last pattern");
+    }
+
+    #[test]
+    fn sanitize_breaks_bus_cycles_and_interpolates_automation() {
+        let mut p = Project::empty();
+        p.mixer[1].route_to = 2;
+        p.mixer[2].route_to = 1;
+        p.mixer[3].send_to = Some(3); // self-send invalid
+        p.automations.push(AutomationLane {
+            name: "Fade".into(),
+            target: AutomationTarget::MasterVolume,
+            color: [200, 150, 80],
+            points: vec![AutoPoint { tick: BAR_TICKS, value: 1.0 }, AutoPoint { tick: 0, value: 0.0 }],
+            muted: false,
+        });
+        p.sanitize();
+        assert!(!(p.mixer[1].route_to == 2 && p.mixer[2].route_to == 1), "cycle must be broken");
+        assert_eq!(p.mixer[3].send_to, None);
+        let lane = &p.automations[0];
+        assert_eq!(lane.points[0].tick, 0);
+        assert!((lane.value_at((BAR_TICKS / 2) as f64).unwrap() - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fingerprint_follows_the_saved_content() {
+        let a = Project::demo();
+        let mut b = a.clone();
+        assert_eq!(project_fingerprint(&a), project_fingerprint(&b));
+        b.tempo += 1.0;
+        assert_ne!(project_fingerprint(&a), project_fingerprint(&b));
+        b.tempo = a.tempo;
+        assert_eq!(project_fingerprint(&a), project_fingerprint(&b), "back to the same content, same fingerprint");
+    }
+
+    #[test]
+    fn autosave_is_due_only_at_or_after_the_tick() {
+        assert!(!autosave_due(59.9, AUTOSAVE_INTERVAL_SECS));
+        assert!(autosave_due(60.0, AUTOSAVE_INTERVAL_SECS));
+        assert!(autosave_due(125.0, 120.0));
+    }
+
+    #[test]
+    fn recovery_is_offered_only_for_a_newer_intact_autosave() {
+        let good = serde_json::to_string(&Project::demo()).unwrap();
+        // no autosave: nothing to offer
+        assert!(recovery_offer(None, None).is_none());
+        assert!(recovery_offer(None, Some(5)).is_none());
+        // an autosave and no explicit save ever: offer it
+        assert!(recovery_offer(Some((10, &good)), None).is_some());
+        // newer than the last explicit save: offer it
+        assert!(recovery_offer(Some((10, &good)), Some(9)).is_some());
+        // the same age or older than the last explicit save: the save already holds it
+        assert!(recovery_offer(Some((10, &good)), Some(10)).is_none());
+        assert!(recovery_offer(Some((10, &good)), Some(11)).is_none());
+        // newer but damaged: never offered
+        let torn = &good[..good.len() / 2];
+        assert!(recovery_offer(Some((10, torn)), None).is_none());
+        assert!(recovery_offer(Some((10, "not json")), None).is_none());
+    }
+
+    #[test]
+    fn offered_recovery_is_the_saved_project() {
+        let mut p = Project::demo();
+        p.tempo = 97.0;
+        let text = serde_json::to_string(&p).unwrap();
+        let got = recovery_offer(Some((2, &text)), None).expect("offered");
+        assert_eq!(got, p);
+    }
+
+    #[test]
+    fn old_comp_amount_becomes_compressor_settings_on_load() {
+        let mut v = serde_json::to_value(Project::empty()).unwrap();
+        v["mixer"][1].as_object_mut().unwrap().remove("compressor");
+        v["mixer"][1]["comp"] = json!(0.6);
+        v["mixer"][2].as_object_mut().unwrap().remove("compressor");
+        v["mixer"][2].as_object_mut().unwrap().remove("comp");
+        let mut p: Project = serde_json::from_value(v).unwrap();
+        p.sanitize();
+        assert_eq!(p.mixer[1].compressor, Some(Compressor::from_legacy_amount(0.6)));
+        // No amount in the file: the old default amount, 0.4
+        assert_eq!(p.mixer[2].compressor, Some(Compressor::from_legacy_amount(0.4)));
+        // Saving writes the settings and never the old amount again.
+        let out = serde_json::to_value(&p).unwrap();
+        assert!(out["mixer"][1].get("comp").is_none());
+        assert!(out["mixer"][1]["compressor"]["ratio"].as_f64().is_some());
+        // Settings out of range or not finite are brought back into range.
+        p.mixer[3].compressor = Some(Compressor { threshold_db: 5.0, ratio: 0.2, attack_ms: f32::NAN, release_ms: 1e9, makeup_db: -4.0 });
+        p.sanitize();
+        let c = p.mixer[3].compressor.unwrap();
+        assert_eq!(c.threshold_db, 0.0);
+        assert_eq!(c.ratio, 1.0);
+        assert_eq!(c.attack_ms, Compressor::default().attack_ms);
+        assert_eq!(c.release_ms, 1000.0);
+        assert_eq!(c.makeup_db, 0.0);
+    }
+
+    #[test]
+    fn legacy_amount_zero_does_nothing_and_one_is_firm() {
+        let off = Compressor::from_legacy_amount(0.0);
+        assert_eq!(off.ratio, 1.0);
+        assert!(off.makeup_db.abs() < 1e-6);
+        let full = Compressor::from_legacy_amount(1.0);
+        assert!((full.ratio - 6.0).abs() < 1e-6);
+        assert!((full.threshold_db - 20.0 * 0.13f32.log10()).abs() < 1e-4);
     }
 }

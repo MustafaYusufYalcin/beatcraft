@@ -1,6 +1,6 @@
 # Command Reference
 
-BeatCraft has 19 commands. The `beatcraft-cli run` program, the MCP `execute` and `batch` tools
+BeatCraft has 28 commands. The `beatcraft-cli run` program, the MCP `execute` and `batch` tools
 and (for `song.export_wav`) `beatcraft-cli render` all run the same commands. Parameters are a JSON
 object; results are a JSON object.
 
@@ -75,7 +75,7 @@ beatcraft-cli run beat.json project.new '{"template": "demo"}'
 
 Summary of the project. No parameters. Result fields: `name`, `tempo`, `swing`, `channels` (index,
 name, kind, volume, pan, mute, insert), `patterns` (index, name, steps, `bars`, `lit_steps`,
-`notes`), `clips` (index, pattern, track, `bar`, `bars`) and `song_bars`. `bars` of a pattern is
+`notes`), `clips` (index, pattern, track, `bar`, `bars`), `song_bars`, `metronome` and `count_in_bars`. `bars` of a pattern is
 its length in bars (it can be fractional, for example 1.25); a clip's `bar` is its first bar
 (whole number, counted from 0) and its `bars` its length. Over MCP the same summary comes from
 `inspect_project`.
@@ -165,7 +165,7 @@ of the same instrument is named "Kick 2", "Kick 3" and so on.
 
 | Parameter | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `kind` | string | yes | | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Lead`, `Pad`, `Pluck` or `Keys`. Case, spaces, hyphens and underscores are ignored, so `open-hat` works. The display labels (`Hat`, `Open hat`, `Sub bass`, `Saw lead`, `Warm pad`, `E-keys`) work too |
+| `kind` | string | yes | | `Kick`, `Snare`, `Clap`, `HiHat`, `OpenHat`, `Tom`, `Bass`, `Sub808`, `Lead`, `Pad`, `Pluck`, `Keys` or `Bell`. Case, spaces, hyphens and underscores are ignored, so `open-hat` works. The display labels (`Hat`, `Open hat`, `Sub bass`, `808 bass`, `Saw lead`, `Warm pad`, `E-keys`, `FM bell`) work too |
 
 Result: `{"channel": index, "name": …, "insert": …}`. Errors: ``missing `kind` ``,
 ``unknown instrument `x` `` (shown lower-cased with spaces and hyphens removed).
@@ -272,6 +272,76 @@ beatcraft-cli run beat.json pattern.set_steps '{"pattern": 0, "count": 32}'
 {
   "pattern": 0,
   "steps": 32
+}
+```
+
+### pattern.clone
+
+Copies a pattern (its name, steps and notes) to the end of the list. The copy is named
+`<name> copy` and gets the next colour. Playlist clips keep playing the original.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | number | yes | | Must exist |
+
+Result: `{"pattern": index of the copy, "name": …}`. Error: `a project holds at most 999 patterns`.
+
+The example starts from a project with one pattern added (two patterns in all).
+
+```sh
+beatcraft-cli run beat.json pattern.clone '{"index": 1}'
+```
+
+```json
+{
+  "name": "Verse copy",
+  "pattern": 2
+}
+```
+
+### pattern.rename
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | number | yes | | Must exist |
+| `name` | string | yes | | Spaces at the start and end are removed. A name that is empty after that is an error |
+
+Result: `{"pattern", "name"}`. Errors: ``missing `name` `` when the name is absent, and
+`the pattern name can't be empty`.
+
+```sh
+beatcraft-cli run beat.json pattern.rename '{"index": 2, "name": "  Chorus "}'
+```
+
+```json
+{
+  "name": "Chorus",
+  "pattern": 2
+}
+```
+
+### pattern.remove
+
+Removes a pattern and every playlist clip that plays it. Later patterns move down one index, and
+the clips that play them follow. A project always keeps at least one pattern.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | number | yes | | Must exist |
+
+Result: `{"patterns": remaining count, "clips_removed": clips that were dropped}`. Error:
+`a project keeps at least one pattern` when it is the last one.
+
+The example starts from a project with three patterns, and no clips.
+
+```sh
+beatcraft-cli run beat.json pattern.remove '{"index": 1}'
+```
+
+```json
+{
+  "clips_removed": 0,
+  "patterns": 2
 }
 ```
 
@@ -431,6 +501,97 @@ beatcraft-cli run beat.json clip.remove '{"index": 0}'
 }
 ```
 
+### clip.move
+
+Moves a playlist clip to another first bar, another track, or both. Give `start`, `track` or
+both; the one you leave out stays as it is. Clips may overlap after a move.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | number | yes | | Position in the clips list (see `project.info`) |
+| `start` | number | no | unchanged | New first bar, counted from 0. Negative is clamped to 0, fractions are cut down |
+| `track` | number | no | unchanged | 0 to 499; otherwise an error |
+
+Result: `{"clip", "track", "bar", "song_bars"}`. Errors: ``clip.move needs `start` (bar) or `track` `` when
+neither is given, and `the playlist ends at bar 1000` when the clip would end past bar 1000. A
+refused move changes nothing.
+
+The examples start from one clip, `clip.add` with `{"pattern": 0, "track": 0, "bar": 0, "bars": 4}`.
+
+```sh
+beatcraft-cli run beat.json clip.move '{"index": 0, "start": 2, "track": 1}'
+```
+
+```json
+{
+  "bar": 2,
+  "clip": 0,
+  "song_bars": 6,
+  "track": 1
+}
+```
+
+### clip.resize
+
+Changes a clip's length, the point in its pattern where it starts playing (`offset`), or both.
+Give `len`, `offset` or both; the one you leave out stays as it is. A pattern shorter than the clip
+loops from its offset.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | number | yes | | Position in the clips list |
+| `len` | number | no | unchanged | Length in bars. Raised to at least 0.25; cut down to a whole tick (1/384 of a bar) |
+| `offset` | number | no | unchanged | Bars into the pattern where playback starts (0.5 is half a bar). Negative is clamped to 0 |
+
+Result: `{"clip", "bars", "offset_bars", "song_bars"}`. Errors: ``clip.resize needs `len` (bars) or `offset` (bars) `` when neither is given,
+`the playlist ends at bar 1000` when the new length runs past bar 1000, and
+`offset must be before bar 1000`. A refused resize changes nothing.
+
+The examples start from one clip, `clip.add` with `{"pattern": 0, "track": 0, "bar": 0, "bars": 4}`.
+
+```sh
+beatcraft-cli run beat.json clip.resize '{"index": 0, "len": 2, "offset": 0.5}'
+```
+
+```json
+{
+  "bars": 2.0,
+  "clip": 0,
+  "offset_bars": 0.5,
+  "song_bars": 2
+}
+```
+
+### clip.duplicate
+
+Copies a playlist clip onto the same track, with the same pattern, length and offset. The copy
+starts right after the original ends, unless you give `start`. The copy plays the same pattern, so
+changing that pattern changes both clips. For an independent copy, run `pattern.clone` and then
+`clip.add` with the new pattern.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `index` | number | yes | | Position in the clips list |
+| `start` | number | no | right after the clip | First bar of the copy, counted from 0. Negative is clamped to 0, fractions are cut down |
+
+Result: `{"clip": index of the copy, "track", "bar", "song_bars"}`. Error:
+`the playlist ends at bar 1000` when the copy would not fit. A refused duplicate adds nothing.
+
+The examples start from one clip, `clip.add` with `{"pattern": 0, "track": 0, "bar": 0, "bars": 4}`.
+
+```sh
+beatcraft-cli run beat.json clip.duplicate '{"index": 0}'
+```
+
+```json
+{
+  "bar": 4,
+  "clip": 1,
+  "song_bars": 8,
+  "track": 0
+}
+```
+
 ### mixer.set
 
 | Parameter | Type | Required | Default | Notes |
@@ -441,10 +602,23 @@ beatcraft-cli run beat.json clip.remove '{"index": 0}'
 | `lowpass` | number | no | unchanged | Clamped to 0 to 1; 1 is open. Needs the low-pass filter loaded |
 | `delay` | number | no | unchanged | Wet amount, clamped to 0 to 1. Needs the delay loaded |
 | `reverb` | number | no | unchanged | Wet amount, clamped to 0 to 1. Needs the reverb loaded |
+| `eq_low`, `eq_mid`, `eq_high` | number | no | unchanged | 3-band EQ gain in dB, clamped to -12 to 12. Needs the 3-band EQ loaded |
+| `drive` | number | no | unchanged | Soft clipper amount, clamped to 0 to 1. Needs the soft clipper loaded |
+| `chorus` | number | no | unchanged | Stereo chorus amount, clamped to 0 to 1. Needs the stereo chorus loaded |
+| `stereo_sep` | number | no | unchanged | Stereo width, clamped to -1 to 1: -1 is mono, 0 is normal, 1 is wide |
+| `route_to` | number | no | unchanged | OUT bus: 0 (Master) or an insert from 1 to 125 (values above 125 become 125). Routing a track to itself is ignored; **rejected** when it would close a loop back to this track (through OUT or SEND links) |
+| `send_to` | number or null | no | unchanged | Aux SEND bus, an insert from 1 to 125, or `null` to clear it. Out-of-range values and a send to itself are ignored; **rejected** when it would close a loop |
+| `send_amount` | number | no | unchanged | Aux send level, clamped to 0 to 1. Only heard while `send_to` is set |
+| `comp` | number | no | unchanged | Older single compressor amount, clamped to 0 to 1. Sets all five compressor settings from it (threshold, ratio and makeup gain follow the amount; attack 5 ms, release 90 ms). Needs the compressor loaded to be heard |
+| `comp_threshold` | number | no | unchanged | Compressor threshold in dB, **rejected** unless it is from -60 to 0. Needs the compressor loaded |
+| `comp_ratio` | number | no | unchanged | Compressor ratio, **rejected** unless it is from 1 to 20 (1 does nothing) |
+| `comp_attack` | number | no | unchanged | Attack in milliseconds, **rejected** unless it is from 0.1 to 200 |
+| `comp_release` | number | no | unchanged | Release in milliseconds, **rejected** unless it is from 5 to 1000 |
+| `comp_makeup` | number | no | unchanged | Makeup gain in dB, **rejected** unless it is from 0 to 24 |
 | `mute` | boolean | no | unchanged | |
 | `solo` | boolean | no | unchanged | Solo on Master is stored but does nothing |
 
-Result: `{"insert", "name", "volume_db", "pan", "mute", "solo"}`. `volume_db` is `null` when the
+Result: `{"insert", "name", "volume_db", "pan", "mute", "solo", "route_to", "send_to"}`. `volume_db` is `null` when the
 fader is at 0. Numbers are stored as 32-bit floats and printed as their nearest 64-bit value, so
 `-0.3` can appear as `-0.30000001192092896`. The effect amounts are stored but not repeated in the result.
 
@@ -469,11 +643,11 @@ beatcraft-cli run beat.json mixer.set '{"insert": 1, "volume": 0.6, "pan": -0.3}
 |---|---|---|---|---|
 | `insert` | number | yes | | 0 to 126 |
 | `slot` | number | yes | | 0 to 9 |
-| `fx` | string | no | empty slot | `filter` (or `lowpass`), `delay`, `reverb`, `limiter`, or `none`; case is ignored. `none`, an empty string, or leaving `fx` out empties the slot |
+| `fx` | string | no | empty slot | `eq`, `filter` (or `lowpass`), `drive` (or `clipper`), `chorus`, `delay`, `reverb`, `compressor`, `limiter`, or `none`; case is ignored. `none`, an empty string, or leaving `fx` out empties the slot |
 
-Result: `{"insert", "slot", "fx": label or null}`. The labels are "Low-pass filter", "Echo delay",
-"Room reverb" and "Soft limiter". Error: ``unknown effect `x` ``. The limiter only has an effect
-on Master (see [Sound Engine](Sound-Engine)).
+Result: `{"insert", "slot", "fx": label or null}`. The labels are "3-band EQ", "Low-pass filter",
+"Soft clipper", "Stereo chorus", "Echo delay", "Room reverb", "Compressor" and "Soft limiter".
+Error: ``unknown effect `x` ``. Effects run in slot order on Master and on every insert track.
 
 ```sh
 beatcraft-cli run beat.json mixer.load_fx '{"insert": 1, "slot": 0, "fx": "delay"}'
@@ -487,30 +661,125 @@ beatcraft-cli run beat.json mixer.load_fx '{"insert": 1, "slot": 0, "fx": "delay
 }
 ```
 
+### transport.metronome
+
+Turns the metronome click on or off. The click sounds on every beat of live playback, with the bar's
+first beat higher. It is saved with the project (`metronome` in the project file), and it is never
+heard in an export. Same as the MET button and ⌘M / Ctrl+M in the app.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `on` | boolean | yes | | `true` turns the click on, `false` off |
+
+Result: `{"metronome": …}`, the new setting. Error: ``missing `on` (true or false)`` when `on` is missing
+or not a boolean. A command that fails changes nothing.
+
+```sh
+beatcraft-cli run beat.json transport.metronome '{"on": true}'
+```
+
+```json
+{
+  "metronome": true
+}
+```
+
+### transport.count_in
+
+Sets the count-in: when live playback starts (play after a stop or a pause), it plays clicks for
+that many bars before the song or pattern starts. The playhead stays where it was during the count-in,
+the clicks sound even when the metronome is off, and the first bar's click is the accented one. The
+count-in is saved with the project (`count_in_bars`) and never affects an export. Same as the CNT
+button and ⌘P / Ctrl+P in the app, where the right-click menu picks the length.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `bars` | number | yes | | One of `0`, `1`, `2` or `4`. `0` turns the count-in off. Any other number is refused |
+
+Result: `{"count_in_bars": …}`, the new setting. Errors: ``missing number `bars` `` when `bars` is
+missing, and `bars must be 0, 1, 2 or 4` for any other value (3, 8, -1, 1.5). A refused value changes
+nothing. A project file that holds another value loads with the nearest offered length below it (3
+becomes 2).
+
+```sh
+beatcraft-cli run beat.json transport.count_in '{"bars": 2}'
+```
+
+```json
+{
+  "count_in_bars": 2
+}
+```
+
+### transport.set_loop
+
+Sets the loop range, the same range the playlist ruler draws (right-drag on the ruler, or Cmd/Ctrl-drag).
+It is stored in the project as `loop_range`, in ticks. Playback loops it only when song mode and loop
+playback are on; `song.export_wav` renders it when `use_loop` is true.
+
+| Parameter | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `from_bar` | integer | with `to_bar` | | First bar of the loop, counted from 0 |
+| `to_bar` | integer | with `from_bar` | | Bar where the loop ends. It is not part of the loop: `from_bar` 1 and `to_bar` 3 loop the bars numbered 1 and 2 (counted from 0) |
+
+Give both numbers to set the loop, or neither (or `null`) to clear it. Result: `{"from_bar", "to_bar"}`, or
+both `null` after a clear. Errors: ``give both `from_bar` and `to_bar`, or neither to clear the loop`` when
+only one is given, `from_bar must be before to_bar`, and a `from_bar` or `to_bar` that is a fraction, a
+negative number or past the song's limit of 1000 bars is refused with ``must be a whole number of bars from
+0 to 1000``. A refused value changes nothing.
+
+```sh
+beatcraft-cli run beat.json transport.set_loop '{"from_bar": 0, "to_bar": 4}'
+```
+
+```json
+{
+  "from_bar": 0,
+  "to_bar": 4
+}
+```
+
 ### song.export_wav
 
-Renders the song to a 44.1 kHz, 16-bit stereo WAV file, playing the arrangement once from the
-start and adding a 2-second tail. An existing file is overwritten.
+Renders the song to a stereo WAV file, playing the arrangement once from the start and adding a
+2-second tail. An existing file is overwritten. By default it renders the whole song at 44.1 kHz, 16-bit.
 
 | Parameter | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `path` | string | yes | | Where to write the file. The folder must exist |
+| `from_bar` | integer | no | 0 | First bar to render. Can be given alone |
+| `to_bar` | integer | no | the song's end | Bar where the render stops (exclusive). Can be given alone |
+| `use_loop` | boolean | no | `false` | `true` renders the loop range from `transport.set_loop` instead of the whole song |
+| `sample_rate` | integer | no | 44100 | `44100` or `48000` |
+| `bits` | integer | no | 16 | `16` or `24`: 24-bit PCM, three bytes per sample, little-endian |
 
-Result: `{"path", "seconds": length including the tail, "measured_bpm"}`. `measured_bpm` is the
+A range keeps everything the song sounds inside it, including notes that started before the range and
+their tails, so the file is the same sound as the whole export, cut to the range. A range end past the
+song's last bar is cut at the song's end. `use_loop` cannot be combined with `from_bar` or `to_bar`.
+
+Result: `{"path", "seconds": length including the tail, "measured_bpm", "from_bar", "to_bar", "sample_rate", "bits"}`.
+`from_bar` and `to_bar` are the rendered range (`to_bar` after the cut at the song's end). `measured_bpm` is the
 project's tempo measured from the rendered length, rounded to a whole number, or `null` when it
-falls outside 20 to 400 (the tempo range). Errors: `the playlist is empty: add clips first`, ``missing `path` ``, the
+falls outside 20 to 400 (the tempo range). Errors: `the playlist is empty: add clips first`, ``missing `path` ``,
+``use either `use_loop` or `from_bar`/`to_bar`, not both``, ``there is no loop range: set one with transport.set_loop first``,
+`from_bar must be before to_bar`, ``` `sample_rate` must be 44100 or 48000 ```, ``` `bits` must be 16 or 24 ```, the
 operating system's message if the file cannot be written (for example
 `No such file or directory (os error 2)`) and `the song is too long for a WAV file`.
 
 ```sh
 beatcraft-cli run beat.json song.export_wav '{"path": "beat.wav"}'
+beatcraft-cli run beat.json song.export_wav '{"path": "loop-48k-24.wav", "use_loop": true, "sample_rate": 48000, "bits": 24}'
 ```
 
 ```json
 {
+  "bits": 16,
+  "from_bar": 0.0,
   "measured_bpm": 140.0,
   "path": "beat.wav",
-  "seconds": 3.7142856121063232
+  "sample_rate": 44100,
+  "seconds": 3.7142856121063232,
+  "to_bar": 1.0
 }
 ```
 
@@ -528,7 +797,7 @@ beatcraft-cli --version
 ```
 
 - **`list`** prints a JSON array of `{"id", "params", "help"}` objects, one per command, in the
-  order of this page. The ids are the 19 headings above.
+  order of this page. The ids are the 28 headings above.
 - **`run`** loads the project file, runs one command, and saves the file again, pretty-printed,
   after every command that succeeds. If the file does not exist `run` starts from an empty
   project and creates the file. The JSON parameters are optional (`{}` is used) and must be one

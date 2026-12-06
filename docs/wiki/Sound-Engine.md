@@ -77,7 +77,7 @@ signal at unity gain.
 ```
 voice -> channel volume * 0.8 -> channel pan -> insert bus
 insert bus -> insert effects -> fader -> pan * sqrt(2) -> Master bus     (if not muted / soloed out)
-Master bus -> Master effects -> Master fader * master VOL knob -> pan * sqrt(2) -> mute -> limiter or clip -> output
+Master bus -> Master effects -> Master fader * master VOL knob -> pan * sqrt(2) -> mute -> metronome -> clip to -1..1 -> output
 ```
 
 - The fixed factor **0.8** after the channel volume is headroom, so a few channels at their
@@ -92,9 +92,9 @@ Master bus -> Master effects -> Master fader * master VOL knob -> pan * sqrt(2) 
 
 ### Limiter and clipping
 
-If Master has the **soft limiter** in one of its slots (it does by default), the final signal goes
-through `tanh`, which rounds off peaks smoothly. Without it the signal is cut hard at -1 and 1. The
-limiter has no effect when loaded on any track other than Master.
+A **soft limiter** slot rounds off peaks with `tanh` at its place in the slot order. Master has one by
+default, so it runs before the Master fader and the VOL knob. The output is still clamped to -1 and 1
+after that, so a level high enough to pass the limiter is cut hard at the output.
 
 ## Voices
 
@@ -123,22 +123,30 @@ limiter has no effect when loaded on any track other than Master.
 | Warm pad | The same three saws, more detuned, with a 0.45 s attack and long release |
 | Pluck | A band-limited square and saw mix with a fast filter sweep and no sustain |
 | E-keys | Two-operator FM: a modulator at twice the note's frequency with a decaying amount |
+| 808 bass (`Sub808`) | A sine an octave below the note, with a pitch punch at the start that settles over about 25 ms, saturated with `tanh`. The `tone` setting adds drive |
+| FM bell (`Bell`) | Glassy inharmonic two-operator FM: a carrier at the note and a modulator at 3.5 times the note, whose depth decays over about 0.2 s |
 
 The `tone` setting changes the character of the drums and the detune of the saws. The `cutoff`,
 `reso` and envelope settings shape the melodic instruments.
 
 ## Effects
 
-Each mixer track runs its effects in this order: low-pass, then delay, then reverb. An effect works
-only while it is loaded in a slot of that track; its amount is the track's `lowpass`, `delay` or
-`reverb` value.
+Each mixer track runs its slots from first to last. An effect works only while it is loaded in a
+slot of that track. Each kind runs once per track, in the first enabled slot that holds it; a slot
+that is off, or whose mix is 0, is skipped. The slot's mix blends the effect with the dry signal.
+The low-pass filter, echo delay and room reverb take their amounts from the track's `lowpass`,
+`delay` and `reverb` values.
 
 | Effect | What it does |
 |---|---|
-| Low-pass filter | A state-variable filter with a cutoff of `60 Hz * 2^(8.5 * amount)` (limited to 22% of the sample rate) and a little resonance. Amount 1 is open |
+| Low-pass filter | A state-variable filter with a cutoff of `60 Hz * 2^(8.5 * amount)` (limited to 22% of the sample rate) and a little resonance. Amount 1 is open. The filter mode can also be high-pass or band-pass |
+| 3-band EQ | A low shelf at 120 Hz, a peaking band at 1 kHz and a high shelf at 5.5 kHz, each from -12 to +12 dB (`eq_low`, `eq_mid`, `eq_high`) |
+| Soft clipper | `tanh` saturation: the signal is driven 1 to 8 times (the `drive` setting, 0 to 1) and scaled back down to keep the level. A drive of 0 does nothing |
+| Stereo chorus | Two short delays of about 14 ms, swept by about 5 ms at 0.75 Hz with the right channel a quarter cycle apart. The `chorus` amount is the wet level, up to 65% |
 | Echo delay | A ping-pong delay with a feedback of 0.45. The delay time is a **dotted eighth note at the project tempo** (0.75 beats), at most 2 seconds. The amount is how loud the echoes are |
 | Room reverb | A small reverb made of six comb filters and two all-pass filters. The amount is the wet level |
-| Soft limiter | Only on Master; see above |
+| Compressor | A feed-forward compressor with a hard knee. A stereo-linked peak detector feeds an envelope follower: the envelope rises at the attack time and falls at the release time. Above the threshold each dB of overshoot on the envelope leaves 1/ratio dB, and the makeup gain is added after that. The track's five `comp_*` settings set it; the slot's mix blends the result with the dry signal |
+| Soft limiter | `tanh` rounds off peaks smoothly at its place in the slot order. Master has one by default |
 
 ## WAV export
 
@@ -146,10 +154,14 @@ only while it is loaded in a slot of that track; its amount is the track's `lowp
 
 - The song is played **once** from the start in song mode, without looping, followed by a
   **2-second tail** so reverbs and echoes can die away. Nothing restarts at the end of the song.
-- The file is 44.1 kHz, 16-bit, stereo PCM with a standard 44-byte header, rendered offline in
-  512-frame blocks (faster than real time).
+- The file is stereo PCM with a standard 44-byte header, at 44.1 kHz (default) or 48 kHz, and 16-bit
+  (default) or 24-bit. A 24-bit sample is three little-endian bytes of the two's-complement value, scaled
+  so that full scale is 8388607. Both formats are PCM format tag 1 in the RIFF/WAVE `fmt ` chunk (source in
+  `docs/PROVENANCE.md`). Rendered offline in 512-frame blocks (faster than real time).
 - The length is the song length (whole bars up to the end of the last clip) plus 2 seconds, and the
-  result's `seconds` is that length.
+  result's `seconds` is that length. A range (`from_bar`/`to_bar` or the loop range) renders the same
+  sound cut to the range: the audio before the range is rendered and dropped, so tails that started
+  earlier are kept. The range plus 2 seconds is the length.
 - `measured_bpm` is the project's tempo measured back from the number of rendered frames, rounded to
   a whole number. It is `null` when that is outside 20 to 400, or when there is nothing to
   measure, so a 128.4 BPM project reports 128.0.

@@ -30,7 +30,7 @@ in both, and the unit tests run once, through the CLI binary (see [Testing](Test
 | `src/model.rs` | Project data (channels, patterns, notes, clips, mixer), the timing and gain rules, `Project::demo`, `sanitize` and `from_json` |
 | `src/synth.rs` | The instrument voices (`Voice`), the random source, the filter and the insert effects (`InsertFx`) |
 | `src/engine.rs` | `Shared` (state shared with the audio thread), `Engine` (sequencer and mixer), audio output, `render_song` and `export_wav` |
-| `src/commands.rs` | The 19 commands (`COMMANDS`, `run`, `info`) |
+| `src/commands.rs` | The 28 commands (`COMMANDS`, `run`, `info`) |
 | `src/bin/beatcraft-cli.rs` | The CLI arguments, loading and saving files, the MCP server |
 | `src/main.rs` | Start-up arguments, window options, and the WebAssembly entry point |
 | `src/app.rs` | The `App` state, top bar and transport, keyboard, browser panel, save, load and export, tap tempo |

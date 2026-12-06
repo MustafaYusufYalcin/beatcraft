@@ -37,7 +37,8 @@ trunk serve --release
 ```
 
 Then open http://127.0.0.1:8080 and click the page once, because browsers keep sound suspended
-until you interact with the page. The web build cannot save projects or export WAV files yet.
+until you interact with the page. The web build saves projects in this browser's storage (Save and Open),
+but it cannot export WAV files.
 
 ### Start-up options
 
@@ -61,7 +62,7 @@ play the demo song."
   `Music\BeatCraft` under `%USERPROFILE%` on Windows (BeatCraft reads `HOME` first and falls back
   to `USERPROFILE`). An existing file with the same name is
   overwritten without asking.
-- **Export song to WAV** (FILE menu) writes `<project name>.wav` into the same folder.
+- **Export song to WAV...** (FILE menu) opens a window: whole song or loop range, 44.1 or 48 kHz, 16 or 24-bit. Export writes `<project name>.wav` into the same folder; the other choices add `-loop`, `-48k` and `-24bit` to the name.
 - **Open saved** (FILE menu) and the Projects list in the browser panel list the
   `*.beatcraft.json` files in that folder. To open a file from anywhere else, pass it on the
   command line.
@@ -118,8 +119,14 @@ Shortcuts are ignored while a text field has focus, except Ctrl/Cmd+S.
 | Z S X D C V G B H N J M | Play the selected channel: C, C#, D, D#, E, F, F#, G, G#, A, A#, B of the keyboard octave |
 | Comma, Q 2 W 3 E R 5 T 6 Y 7 U I | The next octave, from C up to the following C (`,` and `Q` are both the C) |
 | `-` / `=` | Keyboard octave down / up (1 to 8, starts at 5, where Z is key 60 = C5) |
-| Ctrl/Cmd + S | Save |
+| Shift+Space | Audition the selected piano-roll notes once (also the Play sel button) |
+| Alt+D / Alt+P / Alt+C / Alt+T / Alt+E | Piano-roll tool: Draw / Paint / Slice / Mute / Select (Option on a Mac). In the web build on a Mac, Option+letter does not reach the app, so use the piano-roll tool buttons |
+| Ctrl/Cmd + N | New project (an empty project with four drum channels). Asks first when the project has unsaved changes |
+| Ctrl/Cmd + O | Open a saved project |
+| Ctrl/Cmd + S | Save (the projects folder on the desktop app, this browser's storage on the web) |
+| Ctrl/Cmd + R | Open the export window (range, sample rate, bit depth; desktop app) |
 
+Holding Alt, Ctrl or Cmd with a note key plays no note, so those combinations stay free for shortcuts.
 Playing keys sends notes to the selected channel at velocity 0.85 and holds them while the key is
 down. On a drum channel every key plays the same drum sound.
 

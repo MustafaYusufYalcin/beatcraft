@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- The compressor has five settings per mixer track (threshold, ratio, attack, release, makeup gain), shown as small
+  knobs under the core effect knobs when it is loaded. Older projects keep their sound: the single CMP amount is
+  turned into these settings when the project is opened. `mixer.set` takes `comp_threshold`, `comp_ratio`,
+  `comp_attack`, `comp_release` and `comp_makeup`, and rejects values out of range.
+- Channel rack step selection: Shift+drag (or ⌘/Ctrl+drag) selects a rectangle of steps. Copy, Cut, Paste and Delete
+  act on it (Paste lands at the selection's top-left or the last clicked step, clipped to the pattern).
+- Autosave once a minute when the project has changed, and a "Recover autosaved project?" offer at start when
+  the autosave is newer than your last save. In the browser, Save and Open use this browser's storage.
+  Closing the recovery window with its X keeps the offer for this session, so the autosave is not overwritten.
+- New, the demo song and Open ask first when the project has unsaved changes: Save, Discard or Cancel.
+- Two more instruments: 808 bass (`Sub808`) and FM bell (`Bell`); both work in `channel.add`.
+- New insert effects: a 3-band EQ, a soft clipper (drive) and a stereo chorus, in any slot. Each slot can be
+  switched off and has its own mix. `mixer.set` takes `eq_low`, `eq_mid`, `eq_high`, `drive`, `chorus`,
+  `stereo_sep`, `route_to`, `send_to` and `send_amount`.
+- Mute and solo for single notes, clips, channels and playlist tracks.
+- The bus OUT and SEND pickers no longer offer a bus that would close a loop back to the track, and
+  `mixer.set` refuses such a route with an error. Project files with a loop are repaired on load.
+- The compressor's gain follows an attack/release envelope of the level, so attack and release shape the
+  reduction on bass and kick instead of rippling with each waveform cycle.
+- Fixed the piano-roll note resize panicking when a note sits in the last few ticks of the song.
+- Fixed a held piano key never releasing its note when a text field took focus first.
+- Fixed Cmd/Ctrl+M and Cmd/Ctrl+P toggling the metronome and count-in while a name was being typed.
+- Fixed keys pressed during the count-in being recorded on the downbeat with a whole-pattern length.
+- Fixed a channel-rack step selection surviving a project switch, where Delete would clear those steps.
+- Fixed track and pattern rename fields not taking keyboard focus, so typing went to the piano and transport.
+- Fixed audio-thread allocation for every automated insert in each audio chunk.
+- The metronome (MET, ⌘M / Ctrl+M) and a new count-in (CNT, ⌘P / Ctrl+P; right-click to pick 1, 2 or 4 bars)
+  are saved with the project. Count-in clicks sound before live playback starts and never in an export.
+- New commands `transport.metronome`, `transport.count_in` and `transport.set_loop` (loop range in bars).
+- Export (⌘R, FILE, Export song to WAV...) opens a window to pick the whole song or the loop range, 44.1 or
+  48 kHz and 16 or 24-bit. `song.export_wav` takes the same choices, plus a range of bars (`from_bar`, `to_bar`).
+- New commands for the CLI and MCP server that match the app: `clip.move`, `clip.resize`, `clip.duplicate`,
+  `pattern.clone`, `pattern.rename` and `pattern.remove`.
+- Piano-roll tools switch with Alt+D (Draw), Alt+P (Paint), Alt+C (Slice), Alt+T (Mute) and Alt+E (Select).
+  Holding Alt, Ctrl or ⌘ with a note key no longer plays a note.
+- Shift+Space and the Play sel button audition the selected piano-roll notes once.
+- ⌘N starts a new project, ⌘O opens the list of saved projects and ⌘R exports the song to WAV. The browser
+  build saves and opens projects in its own storage; only the WAV export is left out there.
 - Undo and redo for every edit in the app (⌘Z / ⌘⇧Z, or Ctrl on Windows and Linux), from an Edit menu
   too. A drag or a typed name is one step.
 - Select notes in the piano roll and clips in the playlist: click, ⇧-click to add, ⌘-drag for an

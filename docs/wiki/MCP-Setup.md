@@ -31,7 +31,7 @@ text is the plain error message. JSON-RPC errors are only used for protocol prob
 
 | Tool | Input | What it does |
 |---|---|---|
-| `list_commands` | none | The 19 commands with their parameters and help text |
+| `list_commands` | none | The 28 commands with their parameters and help text |
 | `execute` | `command` (string, required), `params` (object) | Runs one command on the open project and returns its result. If the session has a file, the project is saved after the command succeeds |
 | `batch` | `steps` (array of `{command, params}`, required) | Runs the steps in order and returns an array with each result. Saves once at the end if the session has a file |
 | `inspect_project` | none | The `project.info` summary of the open project |

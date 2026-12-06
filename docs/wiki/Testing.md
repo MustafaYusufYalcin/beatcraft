@@ -38,7 +38,7 @@ file. Integration tests are in `tests/cli.rs` and run the real binary through
 | `src/synth.rs` | 6 | Every instrument makes finite sound and ends, note pitch, the random source, the delay time of the echo, the low-pass filter and the reverb tail |
 | `src/engine.rs` | 11 | Silence for an empty song, steps landing on the grid, swing, mute and solo, no re-triggering after the song ends (twice: through `render_song` and through the exported file), clip looping and cutting, a deterministic and in-range demo render, effects only working when loaded, pattern mode looping, and rendering a repaired broken project |
 | `src/commands.rs` | 16 | Every command id is known, the list output, tempo, swing, rename and templates, channels, patterns, steps, notes, clips, mixer and effects, the limit and overflow errors, the WAV header of an export, and that only `song.export_wav` takes a path (the MCP file-access check relies on it) |
-| `tests/cli.rs` | 11 | `list` prints 19 commands, `run` creates and `info` reads a project, `info` and `render` refuse a missing file, bad input and exit codes, the trap-beat example script renders a WAV (Unix only), a hand-broken project file still works, a full MCP session over stdio, and the confined MCP server (roots, `..` and symlink escapes, read-only roots, bad arguments) |
+| `tests/cli.rs` | 11 | `list` prints 28 commands, `run` creates and `info` reads a project, `info` and `render` refuse a missing file, bad input and exit codes, the trap-beat example script renders a WAV (Unix only), a hand-broken project file still works, a full MCP session over stdio, and the confined MCP server (roots, `..` and symlink escapes, read-only roots, bad arguments) |
 
 ## CI
 

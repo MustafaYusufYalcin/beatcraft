@@ -26,7 +26,7 @@ fn list_prints_every_command() {
     let o = cli(&["list"]);
     assert!(o.status.success());
     let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
-    assert_eq!(v.as_array().unwrap().len(), 19, "update the command count in README.md and the wiki");
+    assert_eq!(v.as_array().unwrap().len(), 28, "update the command count in README.md and the wiki");
 }
 
 #[test]
