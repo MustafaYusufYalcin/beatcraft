@@ -2,8 +2,10 @@
 
 use crate::model::*;
 use crate::synth::{InsertFx, LiveKnobs, Voice};
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 pub enum Cmd {
     NoteOn {
@@ -63,8 +65,6 @@ pub struct Shared {
     pub load: f32,
     pub sample_rate: f32,
     pub voices: usize,
-    pub audio_ok: bool,
-    pub device_name: String,
     pub loop_playback: bool,
 }
 
@@ -85,8 +85,6 @@ impl Shared {
             load: 0.0,
             sample_rate: SAMPLE_RATE as f32,
             voices: 0,
-            audio_ok: false,
-            device_name: String::new(),
             loop_playback: true,
         }
     }
@@ -387,7 +385,9 @@ impl Engine {
         let t_start = web_time::Instant::now();
         let frames = out.len() / out_ch;
         // commands
-        for cmd in std::mem::take(&mut s.cmds) {
+        // taken out and put back so the queue keeps its capacity (the audio side relies on it)
+        let mut cmds = std::mem::take(&mut s.cmds);
+        for cmd in cmds.drain(..) {
             match cmd {
                 Cmd::NoteOn { ch, key, vel } => self.spawn(s, ch, key, vel, f32::MAX, true, StepParams::default()),
                 Cmd::NoteOff { ch, key } => {
@@ -407,6 +407,7 @@ impl Engine {
                 }
             }
         }
+        s.cmds = cmds;
         // A start (play after a stop or a pause) begins the count-in; a stop cancels it.
         let starting = s.playing && !self.was_playing;
         self.was_playing = s.playing;
@@ -786,11 +787,278 @@ pub fn effective_fx(ins: &Insert) -> (f32, f32, f32) {
     (if has(FxKind::Filter) { ins.lowpass } else { 1.0 }, if has(FxKind::Delay) { ins.delay } else { 0.0 }, if has(FxKind::Reverb) { ins.reverb } else { 0.0 })
 }
 
-pub type SharedRef = Arc<Mutex<Shared>>;
+/// What the UI thread sends to the audio side, applied in order.
+pub enum ToAudio {
+    /// The edited project. The audio side swaps it in and hands the old one back.
+    Project(Box<Project>),
+    Transport {
+        playing: bool,
+        song_mode: bool,
+        current_pattern: usize,
+    },
+    /// Move the playhead. `seq` is echoed in the status once applied.
+    Seek {
+        ticks: f64,
+        seq: u64,
+    },
+    Cmd(Cmd),
+}
 
-/// Keeps the audio stream alive.
+/// Messages the UI can have queued for the audio side.
+pub const LINK_CAPACITY: usize = 256;
+/// Old projects the audio side can have handed back and not yet freed.
+pub const RETIRED_CAPACITY: usize = 64;
+/// With this many messages waiting, new note starts are dropped (the audio side is not running).
+const BACKLOG_NOTE_LIMIT: usize = 1024;
+
+/// What the audio side publishes after every callback. Plain atomics: no lock, no failure mode.
+pub struct Status {
+    pos_ticks: AtomicU64,
+    counting_in: AtomicBool,
+    load: AtomicU32,
+    voices: AtomicUsize,
+    meters: Vec<[AtomicU32; 2]>,
+    peak_hold: Vec<[AtomicU32; 2]>,
+    scope: Vec<AtomicU32>,
+    scope_pos: AtomicUsize,
+    seek_seq: AtomicU64,
+    late_frees: AtomicU32,
+    dropped_cmds: AtomicU32,
+}
+
+fn atomic_pairs(n: usize) -> Vec<[AtomicU32; 2]> {
+    (0..n).map(|_| [AtomicU32::new(0), AtomicU32::new(0)]).collect()
+}
+
+impl Status {
+    fn new(s: &Shared) -> Self {
+        Self {
+            pos_ticks: AtomicU64::new(0),
+            counting_in: AtomicBool::new(false),
+            load: AtomicU32::new(0),
+            voices: AtomicUsize::new(0),
+            meters: atomic_pairs(s.meters.len()),
+            peak_hold: atomic_pairs(s.peak_hold.len()),
+            scope: (0..s.scope.len()).map(|_| AtomicU32::new(0)).collect(),
+            scope_pos: AtomicUsize::new(0),
+            seek_seq: AtomicU64::new(0),
+            late_frees: AtomicU32::new(0),
+            dropped_cmds: AtomicU32::new(0),
+        }
+    }
+
+    /// Copies what the UI shows out of the engine state. Called by the audio side after every
+    /// callback: relaxed stores only.
+    fn publish(&self, s: &Shared, seek_seq: u64) {
+        let r = Ordering::Relaxed;
+        self.pos_ticks.store(s.pos_ticks.to_bits(), r);
+        self.counting_in.store(s.counting_in, r);
+        self.load.store(s.load.to_bits(), r);
+        self.voices.store(s.voices, r);
+        for (dst, src) in self.meters.iter().zip(&s.meters) {
+            dst[0].store(src[0].to_bits(), r);
+            dst[1].store(src[1].to_bits(), r);
+        }
+        for (dst, src) in self.peak_hold.iter().zip(&s.peak_hold) {
+            dst[0].store(src[0].to_bits(), r);
+            dst[1].store(src[1].to_bits(), r);
+        }
+        for (dst, src) in self.scope.iter().zip(&s.scope) {
+            dst.store(src.to_bits(), r);
+        }
+        self.scope_pos.store(s.scope_pos, r);
+        // last, and with Release: whoever reads this echo then reads the playhead stored above
+        self.seek_seq.store(seek_seq, Ordering::Release);
+    }
+
+    pub fn pos_ticks(&self) -> f64 {
+        f64::from_bits(self.pos_ticks.load(Ordering::Relaxed))
+    }
+
+    pub fn counting_in(&self) -> bool {
+        self.counting_in.load(Ordering::Relaxed)
+    }
+
+    pub fn load(&self) -> f32 {
+        f32::from_bits(self.load.load(Ordering::Relaxed))
+    }
+
+    pub fn voices(&self) -> usize {
+        self.voices.load(Ordering::Relaxed)
+    }
+
+    pub fn read_meters(&self, out: &mut Vec<[f32; 2]>) {
+        out.clear();
+        out.extend(self.meters.iter().map(|m| [f32::from_bits(m[0].load(Ordering::Relaxed)), f32::from_bits(m[1].load(Ordering::Relaxed))]));
+    }
+
+    pub fn read_peak_hold(&self, out: &mut Vec<[f32; 2]>) {
+        out.clear();
+        out.extend(self.peak_hold.iter().map(|m| [f32::from_bits(m[0].load(Ordering::Relaxed)), f32::from_bits(m[1].load(Ordering::Relaxed))]));
+    }
+
+    /// The scope samples with the newest last. `out` must be as long as the scope.
+    pub fn read_scope(&self, out: &mut [f32]) {
+        let n = self.scope.len();
+        let pos = self.scope_pos.load(Ordering::Relaxed);
+        for (i, o) in out.iter_mut().enumerate().take(n) {
+            *o = f32::from_bits(self.scope[(pos + i) % n].load(Ordering::Relaxed));
+        }
+    }
+
+    /// Projects the audio side had to free itself because the hand-back queue was full.
+    #[allow(dead_code)] // read by the tests
+    pub fn late_frees(&self) -> u32 {
+        self.late_frees.load(Ordering::Relaxed)
+    }
+
+    /// Commands the audio side dropped because its queue was full.
+    #[allow(dead_code)] // read by the tests
+    pub fn dropped_cmds(&self) -> u32 {
+        self.dropped_cmds.load(Ordering::Relaxed)
+    }
+
+    fn seek_seq(&self) -> u64 {
+        self.seek_seq.load(Ordering::Acquire)
+    }
+}
+
+/// The UI thread's end of the link to the audio callback.
+pub struct AudioLink {
+    tx: Producer<ToAudio>,
+    backlog: VecDeque<ToAudio>,
+    retired: Consumer<Box<Project>>,
+    status: Arc<Status>,
+    seek_seq: u64,
+}
+
+/// The audio thread's end. Owns the engine's `Shared` outright: nobody else can reach it.
+pub struct AudioSide {
+    rx: Consumer<ToAudio>,
+    retired: Producer<Box<Project>>,
+    status: Arc<Status>,
+    shared: Shared,
+    seek_seq: u64,
+}
+
+/// A connected pair: the UI's link and the audio side that starts with `project`.
+pub fn audio_link(project: Project) -> (AudioLink, AudioSide) {
+    let (tx, rx) = RingBuffer::new(LINK_CAPACITY);
+    let (retired_tx, retired_rx) = RingBuffer::new(RETIRED_CAPACITY);
+    let mut shared = Shared::new(project);
+    // reserved here so that queueing a command on the audio side never allocates
+    shared.cmds.reserve_exact(LINK_CAPACITY);
+    let status = Arc::new(Status::new(&shared));
+    (AudioLink { tx, backlog: VecDeque::new(), retired: retired_rx, status: status.clone(), seek_seq: 0 }, AudioSide { rx, retired: retired_tx, status, shared, seek_seq: 0 })
+}
+
+impl AudioSide {
+    /// Applies what the UI sent, at most `LINK_CAPACITY` messages per call. No lock, no allocation,
+    /// and no freeing: an old project goes back to the UI.
+    pub fn take_messages(&mut self) {
+        for _ in 0..LINK_CAPACITY {
+            let Ok(m) = self.rx.pop() else { break };
+            match m {
+                ToAudio::Project(mut b) => {
+                    std::mem::swap(&mut self.shared.project, &mut *b);
+                    if let Err(PushError::Full(b)) = self.retired.push(b) {
+                        self.status.late_frees.fetch_add(1, Ordering::Relaxed);
+                        drop(b);
+                    }
+                }
+                ToAudio::Transport { playing, song_mode, current_pattern } => {
+                    self.shared.playing = playing;
+                    self.shared.song_mode = song_mode;
+                    self.shared.current_pattern = current_pattern;
+                }
+                ToAudio::Seek { ticks, seq } => {
+                    self.shared.pos_ticks = ticks.max(0.0);
+                    self.seek_seq = seq;
+                }
+                ToAudio::Cmd(c) => {
+                    if self.shared.cmds.len() < self.shared.cmds.capacity() {
+                        self.shared.cmds.push(c);
+                    } else {
+                        self.status.dropped_cmds.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One audio callback: take the messages, render, publish the status.
+    pub fn process(&mut self, engine: &mut Engine, out: &mut [f32], ch: usize) {
+        self.take_messages();
+        engine.render(&mut self.shared, out, ch);
+        self.status.publish(&self.shared, self.seek_seq);
+    }
+}
+
+impl AudioLink {
+    /// Queues a message for the audio side. While the queue is full (or older messages wait), it goes
+    /// to a backlog that stays small: a newer project, transport or seek replaces an older one, and
+    /// past `BACKLOG_NOTE_LIMIT` messages new notes are dropped (note-offs and panics never are).
+    pub fn send(&mut self, m: ToAudio) {
+        if !self.backlog.is_empty() {
+            self.park(m);
+        } else if let Err(PushError::Full(m)) = self.tx.push(m) {
+            self.park(m);
+        }
+    }
+
+    fn park(&mut self, m: ToAudio) {
+        match &m {
+            ToAudio::Project(_) => self.backlog.retain(|b| !matches!(b, ToAudio::Project(_))),
+            ToAudio::Transport { .. } => self.backlog.retain(|b| !matches!(b, ToAudio::Transport { .. })),
+            ToAudio::Seek { .. } => self.backlog.retain(|b| !matches!(b, ToAudio::Seek { .. })),
+            ToAudio::Cmd(Cmd::NoteOn { .. } | Cmd::Preview { .. } | Cmd::Audition { .. }) if self.backlog.len() >= BACKLOG_NOTE_LIMIT => return,
+            ToAudio::Cmd(_) => {}
+        }
+        self.backlog.push_back(m);
+    }
+
+    /// Moves waiting messages to the queue, oldest first, until it is full.
+    pub fn flush(&mut self) {
+        while let Some(m) = self.backlog.pop_front() {
+            if let Err(PushError::Full(m)) = self.tx.push(m) {
+                self.backlog.push_front(m);
+                break;
+            }
+        }
+    }
+
+    /// Moves the playhead; `seek_pending` is true until the audio side has applied it.
+    pub fn seek(&mut self, ticks: f64) {
+        self.seek_seq += 1;
+        let seq = self.seek_seq;
+        self.send(ToAudio::Seek { ticks, seq });
+    }
+
+    pub fn seek_pending(&self) -> bool {
+        self.status.seek_seq() != self.seek_seq
+    }
+
+    /// Frees the projects the audio side handed back. Returns how many.
+    pub fn collect(&mut self) -> usize {
+        let mut n = 0;
+        while let Ok(old) = self.retired.pop() {
+            drop(old);
+            n += 1;
+        }
+        n
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+}
+
+/// Keeps the audio stream alive, and what the app shows about the device.
 pub struct AudioOut {
     _stream: Option<cpal::Stream>,
+    /// An output device is playing.
+    pub ok: bool,
+    pub device_name: String,
 }
 
 impl AudioOut {
@@ -804,7 +1072,9 @@ impl AudioOut {
     }
 }
 
-pub fn start_audio(shared: SharedRef, want_device: bool) -> AudioOut {
+/// Starts the audio output (a device, or a silent real-time thread when there is none) with
+/// `project`, and returns it with the UI's end of the link to it.
+pub fn start_audio(project: &Project, want_device: bool) -> (AudioOut, AudioLink) {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     if want_device {
         let host = cpal::default_host();
@@ -815,27 +1085,13 @@ pub fn start_audio(shared: SharedRef, want_device: bool) -> AudioOut {
                 let name = dev.name().unwrap_or_else(|_| "Output".into());
                 if cfg.sample_format() == cpal::SampleFormat::F32 {
                     let mut engine = Engine::new(sr);
-                    let sh = shared.clone();
+                    let (link, mut side) = audio_link(project.clone());
+                    side.shared.sample_rate = sr;
                     let config: cpal::StreamConfig = cfg.into();
-                    let stream = dev.build_output_stream(
-                        &config,
-                        move |data: &mut [f32], _| {
-                            if let Ok(mut s) = sh.lock() {
-                                engine.render(&mut s, data, ch);
-                            } else {
-                                data.fill(0.0);
-                            }
-                        },
-                        |e| eprintln!("audio error: {e}"),
-                        None,
-                    );
+                    let stream = dev.build_output_stream(&config, move |data: &mut [f32], _| side.process(&mut engine, data, ch), |e| eprintln!("audio error: {e}"), None);
                     if let Ok(stream) = stream {
                         if stream.play().is_ok() {
-                            let mut s = shared.lock().unwrap();
-                            s.sample_rate = sr;
-                            s.audio_ok = true;
-                            s.device_name = name;
-                            return AudioOut { _stream: Some(stream) };
+                            return (AudioOut { _stream: Some(stream), ok: true, device_name: name }, link);
                         }
                     }
                 }
@@ -843,21 +1099,22 @@ pub fn start_audio(shared: SharedRef, want_device: bool) -> AudioOut {
         }
     }
     // No device: keep the engine running in real time so the app still works (silently).
+    let (link, side) = audio_link(project.clone());
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
+        let mut side = side;
         let sr = SAMPLE_RATE as f32;
+        side.shared.sample_rate = sr;
         let mut engine = Engine::new(sr);
         let mut buf = vec![0.0f32; 441 * 2];
         loop {
-            {
-                let mut s = shared.lock().unwrap();
-                s.sample_rate = sr;
-                engine.render(&mut s, &mut buf, 2);
-            }
+            side.process(&mut engine, &mut buf, 2);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     });
-    AudioOut { _stream: None }
+    #[cfg(target_arch = "wasm32")]
+    drop(side);
+    (AudioOut { _stream: None, ok: false, device_name: String::new() }, link)
 }
 
 /// Render the whole song (song mode, from the start) to a 16-bit stereo WAV.
@@ -1675,5 +1932,129 @@ mod tests {
         p.auto_clips.clear();
         p.channels[bass].params.cutoff = 0.0;
         assert_eq!(render_song(&p).pcm, closed.pcm);
+    }
+
+    thread_local! {
+        static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static FREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts allocations and frees per thread, so a test can see what one stretch of code does.
+    struct Counting;
+
+    // SAFETY: every call goes straight to the system allocator; the counters are plain thread-local cells.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            let _ = FREES.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.realloc(p, l, n) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    fn counts() -> (usize, usize) {
+        (ALLOCS.with(|c| c.get()), FREES.with(|c| c.get()))
+    }
+
+    #[test]
+    fn link_applies_messages_in_order() {
+        let (mut link, mut side) = audio_link(Project::empty());
+        let mut p1 = Project::empty();
+        p1.name = "first".into();
+        link.send(ToAudio::Project(Box::new(p1.clone())));
+        link.send(ToAudio::Transport { playing: true, song_mode: true, current_pattern: 0 });
+        link.send(ToAudio::Seek { ticks: 480.0, seq: 1 });
+        link.send(ToAudio::Cmd(Cmd::Panic));
+        side.take_messages();
+        assert_eq!(side.shared.project, p1);
+        assert!(side.shared.playing && side.shared.song_mode);
+        assert_eq!(side.shared.pos_ticks, 480.0);
+        assert_eq!(side.shared.cmds.len(), 1);
+        assert_eq!(link.collect(), 1);
+    }
+
+    #[test]
+    fn project_swap_neither_allocates_nor_frees_on_the_audio_side() {
+        let (mut link, mut side) = audio_link(Project::empty());
+        link.send(ToAudio::Project(Box::new(Project::demo())));
+        link.send(ToAudio::Transport { playing: true, song_mode: true, current_pattern: 0 });
+        link.send(ToAudio::Seek { ticks: 96.0, seq: 1 });
+        let before = counts();
+        side.take_messages();
+        assert_eq!(counts(), before, "the audio side allocated or freed");
+        let before = counts();
+        assert_eq!(link.collect(), 1);
+        assert!(counts().1 > before.1, "the UI side frees the old project");
+    }
+
+    #[test]
+    fn a_full_queue_keeps_order_and_only_the_newest_project() {
+        let (mut link, mut side) = audio_link(Project::empty());
+        let total = LINK_CAPACITY + 50;
+        for i in 0..total {
+            link.send(ToAudio::Cmd(Cmd::Preview { ch: i, key: 60 }));
+        }
+        let mut projects = Vec::new();
+        for n in 1..=3 {
+            let mut p = Project::empty();
+            p.name = format!("project {n}");
+            projects.push(p.clone());
+            link.send(ToAudio::Project(Box::new(p)));
+        }
+        link.send(ToAudio::Seek { ticks: 1.0, seq: 1 });
+        link.send(ToAudio::Seek { ticks: 2.0, seq: 2 });
+        assert_eq!(link.backlog.iter().filter(|m| matches!(m, ToAudio::Project(_))).count(), 1);
+        assert_eq!(link.backlog.iter().filter(|m| matches!(m, ToAudio::Seek { .. })).count(), 1);
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            side.take_messages();
+            for c in side.shared.cmds.drain(..) {
+                if let Cmd::Preview { ch, .. } = c {
+                    seen.push(ch);
+                }
+            }
+            link.flush();
+            link.collect();
+        }
+        side.take_messages();
+        assert_eq!(seen, (0..total).collect::<Vec<_>>(), "every note start arrives, in order");
+        assert_eq!(side.shared.project, projects[2]);
+        assert_eq!(side.shared.pos_ticks, 2.0);
+        assert_eq!(side.status.late_frees(), 0);
+        assert!(link.backlog.is_empty());
+    }
+
+    #[test]
+    fn a_seek_is_pending_until_the_audio_side_publishes_it() {
+        let (mut link, mut side) = audio_link(Project::empty());
+        let mut engine = Engine::new(SAMPLE_RATE as f32);
+        link.seek(960.0);
+        assert!(link.seek_pending());
+        let mut buf = vec![0.0f32; 128];
+        side.process(&mut engine, &mut buf, 2);
+        assert!(!link.seek_pending());
+        assert_eq!(link.status().pos_ticks(), 960.0);
+    }
+
+    #[test]
+    fn render_keeps_the_command_queue_capacity() {
+        let (_link, mut side) = audio_link(Project::empty());
+        let mut engine = Engine::new(SAMPLE_RATE as f32);
+        side.shared.cmds.push(Cmd::Preview { ch: 0, key: 60 });
+        side.shared.cmds.push(Cmd::Panic);
+        let cap = side.shared.cmds.capacity();
+        let mut buf = vec![0.0f32; 128];
+        engine.render(&mut side.shared, &mut buf, 2);
+        assert!(side.shared.cmds.is_empty());
+        assert_eq!(side.shared.cmds.capacity(), cap);
     }
 }

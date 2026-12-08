@@ -5,6 +5,8 @@
 - Checks before calling a change done (CI runs the same, `.github/workflows/ci.yml`):
   `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`,
   `cargo check --target wasm32-unknown-unknown --bin BeatCraft`.
+  On macOS also run `cargo clippy --target wasm32-unknown-unknown --bin BeatCraft -- -D warnings`: it sees the
+  code that is compiled out on macOS, where CI's Linux clippy has failed before (an unused variable).
 - Unit tests live at the bottom of the shared modules and run through the `beatcraft-cli` bin
   (the GUI bin has `test = false`); CLI and MCP tests are in `tests/cli.rs`. See `docs/wiki/Testing.md`.
 - GUI smoke check: `target/debug/BeatCraft --screenshot out.png` opens the window, saves a picture and exits.

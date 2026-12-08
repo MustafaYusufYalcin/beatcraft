@@ -51,31 +51,37 @@ in both, and the unit tests run once, through the CLI binary (see [Testing](Test
 
 ## How the window and the audio talk
 
-The window thread and the audio thread never share the project directly. They meet in one
-`Shared` value behind a mutex:
+The window thread and the audio thread share no memory that either of them locks. The callback owns
+the engine state (`Shared`, inside an `AudioSide`) outright; the window holds the other end, an
+`AudioLink`. Both come from `audio_link` in `engine.rs`.
 
 ```
-                      +--------------------+
-   App (egui thread)  |  Arc<Mutex<Shared>>|  audio callback (cpal thread)
-   ------------------ |  ----------------  |  ---------------------------
-   project (edited)   |  project (copy)    |  Engine::render(&mut Shared, out)
-   playing, song_mode |  playing, ...      |    drains cmds
-   current_pattern    |  cmds: Vec<Cmd>    |    advances the sequencer
-   meters, scope ...  |  meters, scope ... |    mixes and writes meters, scope
-                      +--------------------+
-        push_to_engine ->        <- sync_from_engine
-        send(Cmd) -------------> cmds
+   App (egui thread)                                 audio callback (cpal thread)
+   -----------------                                 ----------------------------
+   project (edited)                                  AudioSide { Shared, Engine }
+   AudioLink:  send / flush  --- ToAudio queue --->  take_messages (at most 256 per buffer)
+               collect       <-- retired projects--  hands the old project back
+               status()      <-- Status (atomics) -  publish after every buffer
 ```
 
 - The `App` owns the project being edited. Every change sets a `dirty` flag. Once per frame
-  `push_to_engine` copies the whole project into `Shared` if it is dirty, and always copies
-  `playing`, `song_mode` and `current_pattern`.
-- Once per frame `sync_from_engine` reads back the playhead (`pos_ticks`), meters, scope samples,
-  CPU load, voice count and whether an audio device is running.
-- One-off events go through the `Cmd` queue (`Cmd::NoteOn`, `NoteOff`, `Preview`, `Panic`),
-  pushed by `App::send`. The audio callback drains the queue at the start of each buffer. Typing
-  on the computer keyboard, clicking a channel name and previewing piano-roll notes use it.
-- The audio callback locks the mutex for every buffer. If the lock is poisoned it writes silence.
+  `push_to_engine` sends a copy of the project (`ToAudio::Project`) if it is dirty, and a
+  `ToAudio::Transport` (`playing`, `song_mode`, `current_pattern`) when one of them changed.
+- The callback swaps the new project in and pushes the old one onto a second queue; the window
+  frees it in `sync_from_engine` (`AudioLink::collect`). The callback never frees a project and never
+  takes a lock.
+- Once per frame `sync_from_engine` reads the `Status` the callback publishes after every buffer:
+  the playhead, meters, scope samples, CPU load and voice count. A seek (`set_position`) is echoed in
+  the status, so the window does not show the old playhead for a frame after it.
+- One-off events go through the same queue as `ToAudio::Cmd` (`Cmd::NoteOn`, `NoteOff`, `Preview`,
+  `Panic`), pushed by `App::send`. Typing on the computer keyboard, clicking a channel name and
+  previewing piano-roll notes use it.
+- The queue holds 256 messages. When it is full, messages wait in a small backlog on the window's side:
+  a newer project, transport or seek replaces an older one, and past 1024 waiting messages new notes are
+  dropped (so a browser tab whose audio has not started cannot grow without bound).
+- **Not real-time safe yet:** `Engine::render` itself still allocates (the list of triggers it builds
+  for each buffer, voice growth and the audition notes), so a buffer can still be late. Only the hand-off
+  between the window and the callback is lock-free and allocation-free.
 
 ### Audio output and the fallback
 

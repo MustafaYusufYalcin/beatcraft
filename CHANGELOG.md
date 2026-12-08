@@ -4,8 +4,9 @@
 
 - No more colour strips at the panel edges while the window is resized: the glass backdrop now follows the panels of the
   same frame instead of the previous one.
-- Editing a large project no longer makes the audio wait: the project copy for the audio engine is made outside the lock
-  the audio thread takes.
+- Editing a large project no longer makes the audio wait: the window and the audio callback no longer share a lock. Edits,
+  transport changes and notes travel through a lock-free queue, the callback publishes the playhead and meters as plain
+  numbers, and the old project is freed on the window's side, never inside the callback.
 - System glass on macOS 26 and later: the glass surfaces (top strip, transport, browser, mixer, floating windows,
   menus and tooltips) are now the operating system's own glass material instead of BeatCraft's imitation, with the
   playlist showing through it. Appearance still has the Clear to Tinted slider (Clear is the system's clear style, the

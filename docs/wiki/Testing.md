@@ -6,7 +6,7 @@
 cargo test
 ```
 
-This runs 241 tests and takes a few seconds. They need no audio device, no network and no window.
+This runs 246 tests and takes a few seconds. They need no audio device, no network and no window.
 Tests that write files use names like `beatcraft-test-<process id>-<name>` in your temporary folder
 and remove them when they finish.
 
@@ -30,15 +30,15 @@ shared module's tests run once, in the CLI binary, instead of twice. Unit tests 
 `#[cfg(test)] mod tests` at the bottom of each file. Integration tests are in `tests/cli.rs` and run the
 real binary through `env!("CARGO_BIN_EXE_beatcraft-cli")`.
 
-## What the 241 tests cover
+## What the 246 tests cover
 
-228 unit tests in the CLI binary and 13 integration tests.
+233 unit tests in the CLI binary and 13 integration tests.
 
 | File | Tests | Covers |
 |---|---|---|
 | `src/model.rs` | 59 | The volume taper, the pan law, timing constants and conversions, swing snapping, pattern length rounding, adding, removing, cloning and moving channels and patterns (with their pattern data and automation following), the tempo-from-audio window, key names, that `sanitize` leaves good projects unchanged, is idempotent and repairs broken projects (non-finite numbers, missing channels and patterns, bus, send and sidechain loops, broken automation clips), rejecting garbage JSON, JSON round trips, that projects saved before the LFO and sampler, transport settings, markers, step values, solo/mute fields, sidechain and automation clips still load, markers staying sorted and the marker loop, step values clamped on set and load, count-in lengths, the save fingerprint, autosave timing and recovery, the old compressor amount, automation clip values, which instruments are offered without file access, that a drum's cutoff can't get an automation clip, and what a control reports as automating it |
 | `src/synth.rs` | 27 | Every instrument makes finite sound and ends, the sampler's pitch by key and root key, its stereo, its silence without a file, and no click when its cutoff moves through fully open; that an LFO at amount 0 changes nothing and that it moves pitch and cutoff, note pitch, the random source, the echo's delay time, the low-pass filter, the reverb tail, slot bypass and mix, the EQ response, and the compressor (ratio, threshold, makeup, attack, a steady gain, a sidechain key, and an envelope that decays to exactly 0) |
-| `src/engine.rs` | 37 | Silence for an empty song, steps on the grid, swing, step shift, pan and pitch, mute and solo of channels and tracks, no re-triggering after the song ends, WAV headers and 24-bit/48 kHz output, export ranges and refused options, clip looping, cutting and offsets, a deterministic demo render, effects only working when loaded, pattern mode looping, a repaired broken project, metronome and count-in, sidechain ducking and processing order (also when a send goes to the route's own target), bus routing and sends, automation of the master, inserts, channels and tempo, clips winning over lanes, and the audition |
+| `src/engine.rs` | 42 | Silence for an empty song, steps on the grid, swing, step shift, pan and pitch, mute and solo of channels and tracks, no re-triggering after the song ends, WAV headers and 24-bit/48 kHz output, export ranges and refused options, clip looping, cutting and offsets, a deterministic demo render, effects only working when loaded, pattern mode looping, a repaired broken project, metronome and count-in, sidechain ducking and processing order (also when a send goes to the route's own target), bus routing and sends, automation of the master, inserts, channels and tempo, clips winning over lanes, and the audition, the lock-free link to the audio callback (messages in order, no allocation or freeing on the audio side when a project is swapped in, a full queue keeping order and only the newest project, a seek pending until the audio side publishes it, the command queue keeping its capacity) |
 | `src/commands.rs` | 47 | Every command id is known, the list output, project, channel, pattern, step, `step.set_param`, note, clip, track, mixer, effect, routing, compressor and sidechain commands (a sidechain is checked against a route or send in the same call, and must be a number or null), clone and move, the limit and overflow errors, transport and loop, markers, WAV export and its options, the MIDI export and import, `channel.load_sample`, the LFO fields of `channel.set` (a refused call changes nothing), automation clips and their targets, and that only the commands in `PATH_COMMANDS` take a path (the MCP file-access check relies on it) |
 | `src/edit.rs` | 36 | Undo history, snap grids, selections, copy, paste, duplicate, nudge, transpose and the other note and clip transforms, step-rectangle copy, paste and clear, the playlist's follow-the-playhead paging, flags of markers on the same bar sitting side by side, and the playlist drawn past its last marker |
 | `src/look.rs` | 9 | The glass look: the three anchors are exact, quarter amounts are midpoints, bad amounts clamp, tint and blur never fall as the amount rises, text stays readable (contrast) over white and over the brightest clip at every amount, the system amount is read from the two `defaults` outputs, the system glass follows the slider or the system, and the saved settings default, round-trip and clamp |

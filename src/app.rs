@@ -1,7 +1,7 @@
 //! Main window: menu, transport toolbar, browser, and window management.
 
 use crate::edit::{self, FollowView, History, Selection, Snap};
-use crate::engine::{self, Cmd, SharedRef};
+use crate::engine::{self, Cmd, ToAudio};
 use crate::glass;
 use crate::glass::WindowExt as _;
 use crate::look::{GlassLook, GlassPrefs};
@@ -137,7 +137,10 @@ pub enum Switch {
 
 pub struct App {
     pub project: Project,
-    pub shared: SharedRef,
+    /// The UI's end of the link to the audio callback (a `RefCell` because `send` takes `&self`).
+    link: std::cell::RefCell<engine::AudioLink>,
+    /// The last transport state sent to the audio side.
+    sent_transport: Option<(bool, bool, usize)>,
     _audio: engine::AudioOut,
     pub dirty: bool,
     /// Fingerprint of the project as last written to disk or browser storage (an explicit save or an
@@ -291,13 +294,13 @@ impl App {
         let (glass_prefs, glass_forced) = load_glass_prefs(glass_arg, screenshot.is_some());
         col::set_glass(glass_prefs.enabled);
         let project = Project::demo();
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(engine::Shared::new(project.clone())));
-        let audio = engine::start_audio(shared.clone(), screenshot.is_none());
+        let (audio, link) = engine::start_audio(&project, screenshot.is_none());
         let history = History::new(&project);
         let persisted_fp = project_fingerprint(&project);
         let mut app = Self {
             project,
-            shared,
+            link: std::cell::RefCell::new(link),
+            sent_transport: None,
             _audio: audio,
             dirty: false,
             persisted_fp,
@@ -419,13 +422,7 @@ impl App {
         if app.screenshot.is_some() {
             // show something alive in the check picture
             app.playing = true;
-            let mut s = app.shared.lock().unwrap();
-            s.playing = true;
-            s.song_mode = true;
-            s.pos_ticks = (STEPS_PER_BAR * STEP_TICKS * 6) as f64;
-        } else {
-            let mut s = app.shared.lock().unwrap();
-            s.song_mode = true;
+            app.set_position((STEPS_PER_BAR * STEP_TICKS * 6) as f64);
         }
         app
     }
@@ -618,44 +615,49 @@ impl App {
     }
 
     pub fn send(&self, cmd: Cmd) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.cmds.push(cmd);
-        }
+        self.link.borrow_mut().send(ToAudio::Cmd(cmd));
     }
 
     fn sync_from_engine(&mut self) {
-        if let Ok(s) = self.shared.lock() {
-            self.pos_ticks = s.pos_ticks;
-            self.counting_in = s.counting_in;
-            self.meters.clone_from(&s.meters);
-            self.peak_hold.clone_from(&s.peak_hold);
-            let n = s.scope.len();
-            for i in 0..n {
-                self.scope[i] = s.scope[(s.scope_pos + i) % n];
-            }
-            self.load = s.load;
-            self.voices = s.voices;
-            self.audio_ok = s.audio_ok;
-            if self.device.is_empty() {
-                self.device = s.device_name.clone();
-            }
+        let mut link = self.link.borrow_mut();
+        // old projects the audio side handed back are freed here, not in the callback
+        link.collect();
+        let st = link.status();
+        if !link.seek_pending() {
+            self.pos_ticks = st.pos_ticks();
+        }
+        self.counting_in = st.counting_in();
+        st.read_meters(&mut self.meters);
+        st.read_peak_hold(&mut self.peak_hold);
+        st.read_scope(&mut self.scope);
+        self.load = st.load();
+        self.voices = st.voices();
+        self.audio_ok = self._audio.ok;
+        if self.device.is_empty() {
+            self.device = self._audio.device_name.clone();
         }
     }
 
+    /// Sends the edited project and a changed transport state to the audio side.
     fn push_to_engine(&mut self) {
-        // the clone and the drop of the old project happen outside the lock the audio callback takes
-        let fresh = self.dirty.then(|| self.project.clone());
-        let mut old = None;
-        if let Ok(mut s) = self.shared.lock() {
-            if let Some(p) = fresh {
-                old = Some(std::mem::replace(&mut s.project, p));
-            }
-            s.playing = self.playing;
-            s.song_mode = self.song_mode;
-            s.current_pattern = self.current_pattern;
+        let mut link = self.link.borrow_mut();
+        if self.dirty {
+            link.send(ToAudio::Project(Box::new(self.project.clone())));
         }
-        drop(old);
+        let t = (self.playing, self.song_mode, self.current_pattern);
+        if self.sent_transport != Some(t) {
+            link.send(ToAudio::Transport { playing: t.0, song_mode: t.1, current_pattern: t.2 });
+            self.sent_transport = Some(t);
+        }
+        link.flush();
         self.dirty = false;
+    }
+
+    /// Sends the transport state to the audio side at once.
+    fn send_transport(&mut self) {
+        let t = (self.playing, self.song_mode, self.current_pattern);
+        self.link.borrow_mut().send(ToAudio::Transport { playing: t.0, song_mode: t.1, current_pattern: t.2 });
+        self.sent_transport = Some(t);
     }
 
     fn flush_recording_notes(&mut self) {
@@ -725,9 +727,7 @@ impl App {
             // a hand scroll pauses following only until the next play
             self.follow_paused = false;
         }
-        if let Ok(mut s) = self.shared.lock() {
-            s.playing = self.playing;
-        }
+        self.send_transport();
         self.hint = if self.playing {
             if self.recording {
                 "Recording… play notes on the keyboard".into()
@@ -763,17 +763,14 @@ impl App {
     pub fn stop(&mut self) {
         self.flush_recording_notes();
         self.playing = false;
-        if let Ok(mut s) = self.shared.lock() {
-            s.playing = false;
-            s.pos_ticks = 0.0;
-            s.cmds.push(Cmd::Panic);
-        }
+        self.send_transport();
+        self.set_position(0.0);
+        self.send(Cmd::Panic);
     }
 
     pub fn set_position(&mut self, ticks: f64) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.pos_ticks = ticks.max(0.0);
-        }
+        self.pos_ticks = ticks.max(0.0);
+        self.link.borrow_mut().seek(ticks);
     }
 
     fn save(&mut self) {
