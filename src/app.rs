@@ -286,6 +286,8 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open: Option<PathBuf>, glass_arg: Option<GlassPrefs>, native_wanted: bool) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let _ = cc;
         let (glass_prefs, glass_forced) = load_glass_prefs(glass_arg, screenshot.is_some());
         col::set_glass(glass_prefs.enabled);
         let project = Project::demo();
