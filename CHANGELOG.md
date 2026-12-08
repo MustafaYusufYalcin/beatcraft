@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- No more colour strips at the panel edges while the window is resized: the glass backdrop now follows the panels of the
+  same frame instead of the previous one.
+- Editing a large project no longer makes the audio wait: the project copy for the audio engine is made outside the lock
+  the audio thread takes.
 - System glass on macOS 26 and later: the glass surfaces (top strip, transport, browser, mixer, floating windows,
   menus and tooltips) are now the operating system's own glass material instead of BeatCraft's imitation, with the
   playlist showing through it. Appearance still has the Clear to Tinted slider (Clear is the system's clear style, the

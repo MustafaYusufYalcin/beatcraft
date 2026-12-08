@@ -35,16 +35,15 @@ pub const SHOWN_TRACKS: usize = 64;
 
 impl App {
     /// With glass on: a plain copy of the playlist (lane stripes and clips, no text; repeated sideways
-    /// and downwards) over the whole window, painted before any panel so the glass panels blur it and
-    /// the clips seem to continue under them. The real playlist is drawn opaque on top.
-    pub fn paint_backdrop(&self, ctx: &egui::Context, islands: &[(Rect, egui::Margin)]) {
-        let p = ctx.layer_painter(egui::LayerId::background());
-        for b in self.backdrop_rects(ctx.content_rect(), islands) {
-            p.rect_filled(b.rect, b.radius, b.color);
-        }
+    /// and downwards) under the whole window, so the glass panels blur it and the clips seem to
+    /// continue under them. It goes into `slot`, the first shape of the background layer, which
+    /// was reserved at the start of the frame; the real playlist is drawn opaque on top.
+    pub fn paint_backdrop(&self, ctx: &egui::Context, slot: egui::layers::ShapeIdx) {
+        let shapes = self.backdrop_rects(ctx.content_rect(), &self.islands).into_iter().map(|b| egui::Shape::rect_filled(b.rect, b.radius, b.color)).collect();
+        ctx.layer_painter(egui::LayerId::background()).set(slot, egui::Shape::Vec(shapes));
     }
 
-    /// The rectangles of the backdrop, bottom to top, from the playlist geometry of the last frame.
+    /// The rectangles of the backdrop, bottom to top, from this frame's playlist geometry and islands.
     pub fn backdrop_rects(&self, screen: Rect, islands: &[(Rect, egui::Margin)]) -> Vec<NativeRect> {
         let Some((origin, tick_px)) = self.pl_geom else { return Vec::new() };
         let mut out = vec![NativeRect { rect: screen, color: col::BG, radius: 0.0 }];

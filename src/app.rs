@@ -265,13 +265,16 @@ pub struct App {
     /// The system's own glass, when this run uses it (macOS 26 and later).
     #[cfg(target_os = "macos")]
     native: Option<crate::glass_native::NativeGlass>,
-    /// The panels with a gap around them, as of the last frame.
-    islands: Vec<(egui::Rect, egui::Margin)>,
+    /// The panels with a gap around them, as of this frame (filled in once the panels have been shown).
+    pub islands: Vec<(egui::Rect, egui::Margin)>,
+    /// The first shape of the background layer, held back at the start of a frame and filled with the
+    /// glass backdrop at its end, when this frame's panels are known.
+    backdrop_slot: Option<egui::layers::ShapeIdx>,
     /// The window's title bar is under our top strip (macOS, with the system's glass).
     chrome: bool,
     style_glass: Option<(bool, bool)>,
     show_appearance: bool,
-    /// Where the playlist grid was drawn last frame (the top-left of track 0 at tick 0, after
+    /// Where the playlist grid was drawn this frame (the top-left of track 0 at tick 0, after
     /// scrolling) and its tick width, so the glass backdrop can continue it under the panels.
     pub pl_geom: Option<(egui::Pos2, f32)>,
     // screenshot
@@ -390,6 +393,7 @@ impl App {
             #[cfg(target_os = "macos")]
             native: native_wanted.then(|| native_setup(cc)).flatten(),
             islands: Vec::new(),
+            backdrop_slot: None,
             chrome: native_wanted && cfg!(target_os = "macos"),
             style_glass: None,
             show_appearance: false,
@@ -637,14 +641,18 @@ impl App {
     }
 
     fn push_to_engine(&mut self) {
+        // the clone and the drop of the old project happen outside the lock the audio callback takes
+        let fresh = self.dirty.then(|| self.project.clone());
+        let mut old = None;
         if let Ok(mut s) = self.shared.lock() {
-            if self.dirty {
-                s.project = self.project.clone();
+            if let Some(p) = fresh {
+                old = Some(std::mem::replace(&mut s.project, p));
             }
             s.playing = self.playing;
             s.song_mode = self.song_mode;
             s.current_pattern = self.current_pattern;
         }
+        drop(old);
         self.dirty = false;
     }
 
@@ -1956,11 +1964,7 @@ impl App {
             self.glass_failed_seen = true;
             ctx.request_repaint();
         }
-        self.islands = glass::take_islands(ctx);
-        if on && !native {
-            let islands = self.islands.clone();
-            self.paint_backdrop(ctx, &islands);
-        }
+        self.backdrop_slot = (on && !native).then(|| ctx.layer_painter(egui::LayerId::background()).add(egui::Shape::Noop));
     }
 
     /// Whether this run draws its glass with the system's own (a window set up for it).
@@ -2207,6 +2211,10 @@ impl eframe::App for App {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        self.islands = glass::take_islands(ctx);
+        if let Some(slot) = self.backdrop_slot.take() {
+            self.paint_backdrop(ctx, slot);
         }
         #[cfg(target_os = "macos")]
         self.sync_native(ctx);

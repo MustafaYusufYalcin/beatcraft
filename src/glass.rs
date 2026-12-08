@@ -514,7 +514,8 @@ fn islands_id() -> egui::Id {
     egui::Id::new("beatcraft_glass_islands")
 }
 
-/// The panels drawn last frame with a gap around them: the glass rect and the gap.
+/// The panels drawn this frame with a gap around them: the glass rect and the gap. Taken once the
+/// frame's panels have been shown.
 pub fn take_islands(ctx: &egui::Context) -> Vec<(Rect, egui::Margin)> {
     ctx.data_mut(|d| d.remove_temp::<Vec<(Rect, egui::Margin)>>(islands_id())).unwrap_or_default()
 }
